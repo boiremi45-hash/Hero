@@ -1,0 +1,6 @@
+{
+  "name": "HERO",
+  "description": "App Lock & Anti-Theft Trap with local PIN, biometric unlock, intruder logs, and anti-theft trap defense.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

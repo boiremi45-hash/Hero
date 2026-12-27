@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hero_black">#FF09090B</color>
+    <color name="hero_surface">#FF131417</color>
+    <color name="hero_surface_elevated">#FF1C1E23</color>
+    <color name="hero_gold">#FFD4AF37</color>
+    <color name="hero_gold_bright">#FFF2D675</color>
+    <color name="hero_white">#FFF8F7F4</color>
+    <color name="hero_danger">#FFEF4444</color>
+    <color name="hero_success">#FF22C55E</color>
+</resources>

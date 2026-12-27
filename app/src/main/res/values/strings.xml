@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">HERO</string>
+    <string name="app_tagline">App Lock &amp; Anti-Theft Trap</string>
+    <string name="hero_protected">HERO Protected</string>
+    <string name="protection_channel_name">HERO Protection Service</string>
+    <string name="protection_channel_desc">Monitors locked apps and keeps HERO defense active locally.</string>
+    <string name="protection_notif_title">HERO Protection Active</string>
+    <string name="protection_notif_text">Monitoring locked apps offline on this device.</string>
+    <string name="device_admin_label">HERO Device Lock</string>
+    <string name="device_admin_desc">Allows HERO to lock the device screen immediately when Anti-Theft Trap Mode is triggered.</string>
+
+    <!-- Exact trap popup strings -->
+    <string name="trap_dialog_message">You are about to unlock the app, do you wish to continue?\nTap continue 5 times to unlock.</string>
+    <string name="trap_dialog_button">Continue</string>
+    <string name="reveal_pin_label">Reveal pin</string>
+    <string name="unlocking_label">Unlocking...</string>
+    <string name="protection_active_banner">HERO Protection Active</string>
+
+    <!-- Navigation labels -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_apps">Apps</string>
+    <string name="nav_log">Intruders</string>
+    <string name="nav_settings">Settings</string>
+</resources>
