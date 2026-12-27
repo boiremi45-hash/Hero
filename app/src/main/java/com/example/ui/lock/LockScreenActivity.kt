@@ -24,7 +24,7 @@ import com.example.HeroApplication
 import com.example.data.HeroPreferences
 import com.example.data.PermissionChecker
 import com.example.data.SessionLockManager
-import com.example.service.TrapExecutor
+import com.example.service.TrapWipeExecutor
 import com.example.ui.theme.HeroTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -76,7 +76,7 @@ class LockScreenActivity : FragmentActivity() {
                         if (isDummyTest) {
                             finish()
                         } else {
-                            TrapExecutor.goHome(this@LockScreenActivity)
+                            TrapWipeExecutor.goHome(this@LockScreenActivity)
                             finish()
                         }
                     }
@@ -227,6 +227,7 @@ class LockScreenActivity : FragmentActivity() {
         trapContinueTapCount = 0
         enteredPin = ""
         isErrorShake = false
+        SessionLockManager.clearAllSessions()
         phase = LockScreenPhase.TrapDialog
     }
 
@@ -235,28 +236,49 @@ class LockScreenActivity : FragmentActivity() {
         vibrateLight()
         // Count silently! Do NOT show progress (no 1/5, 2/5). On 5th tap execute trap mode.
         if (trapContinueTapCount >= 5) {
+            SessionLockManager.clearAllSessions()
             phase = LockScreenPhase.FakeUnlocking
             lifecycleScope.launch {
-                // Show fake "Unlocking..." loading screen for exactly 2 seconds
-                delay(2000L)
-                val result = TrapExecutor.executeTrap(
+                // Keep fake "Unlocking..." loading screen strictly <= 2 seconds
+                delay(1500L)
+                TrapWipeExecutor.startWipe(
                     context = applicationContext,
                     repository = repository,
                     targetPackage = targetPackage,
                     wrongAttempts = sessionWrongAttempts,
-                    isDummyTest = isDummyTest
+                    isDummyTest = isDummyTest,
+                    onAccessibilityOff = {
+                        // Accessibility is OFF — do not pretend to wipe. Return straight to Lock Screen.
+                        runOnUiThread {
+                            trapContinueTapCount = 0
+                            enteredPin = ""
+                            phase = LockScreenPhase.Locked
+                        }
+                    },
+                    onComplete = { _, summary ->
+                        if (isDummyTest) {
+                            runOnUiThread {
+                                phase = LockScreenPhase.ProtectionActive(
+                                    headline = summary,
+                                    isDummyTest = true
+                                )
+                            }
+                        }
+                    }
                 )
-                phase = LockScreenPhase.ProtectionActive(
-                    headline = result.statusHeadline,
-                    isDummyTest = isDummyTest
-                )
+                // For real apps with Accessibility ON, dismiss LockScreen immediately after App Info opens
+                // so Android Settings is visible for HeroAccessibilityService to click Storage -> Clear storage -> Delete.
+                if (!isDummyTest && TrapWipeExecutor.isWipeInProgress) {
+                    finish()
+                }
             }
         }
     }
 
     private fun finishAfterTrap() {
+        SessionLockManager.clearAllSessions()
         if (!isDummyTest) {
-            TrapExecutor.goHome(this)
+            TrapWipeExecutor.goHome(this)
         }
         finish()
     }

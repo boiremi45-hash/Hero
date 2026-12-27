@@ -3,53 +3,49 @@ package com.example.data
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Tracks per-session unlocked packages so owners can use an unlocked app smoothly.
- * Automatically re-locks any package after leaving it for > 30 seconds OR on screen off.
+ * Tracks unlocked packages strictly for the active foreground session.
+ * Immediately clears unlocked sessions when:
+ * - User leaves the locked app (switches to Home, another app, or HERO)
+ * - Screen turns off (ACTION_SCREEN_OFF)
+ * - Trap Mode triggers
  */
 object SessionLockManager {
-    private const val RELOCK_AWAY_TIMEOUT_MS = 30_000L
+    private val unlockedPackages = ConcurrentHashMap.newKeySet<String>()
 
-    private val unlockedLastSeenMs = ConcurrentHashMap<String, Long>()
     @Volatile
     var currentLockScreenPackage: String? = null
 
     fun markUnlocked(packageName: String) {
-        unlockedLastSeenMs[packageName] = System.currentTimeMillis()
+        unlockedPackages.clear()
+        unlockedPackages.add(packageName)
         if (currentLockScreenPackage == packageName) {
             currentLockScreenPackage = null
         }
     }
 
-    fun isUnlocked(packageName: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val lastSeen = unlockedLastSeenMs[packageName] ?: return false
-        return if (nowMs - lastSeen <= RELOCK_AWAY_TIMEOUT_MS) {
-            true
-        } else {
-            unlockedLastSeenMs.remove(packageName)
-            false
-        }
+    fun isUnlocked(packageName: String): Boolean {
+        return unlockedPackages.contains(packageName)
     }
 
-    fun touchActivePackage(packageName: String, nowMs: Long = System.currentTimeMillis()) {
-        if (unlockedLastSeenMs.containsKey(packageName)) {
-            unlockedLastSeenMs[packageName] = nowMs
+    /**
+     * Immediately re-locks any previously unlocked app the moment the foreground moves away from it.
+     */
+    fun onForegroundChanged(activePackage: String, heroPackageName: String) {
+        // Ignore HERO's own LockScreenActivity while it is displayed on top
+        if (currentLockScreenPackage != null && activePackage == heroPackageName) {
+            return
         }
-        // Expire any other unlocked apps that haven't been active for > 30s
-        val iterator = unlockedLastSeenMs.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.key != packageName && nowMs - entry.value > RELOCK_AWAY_TIMEOUT_MS) {
-                iterator.remove()
-            }
+        if (unlockedPackages.isNotEmpty() && !unlockedPackages.contains(activePackage)) {
+            unlockedPackages.clear()
         }
     }
 
     fun forceRelockPackage(packageName: String) {
-        unlockedLastSeenMs.remove(packageName)
+        unlockedPackages.remove(packageName)
     }
 
     fun clearAllSessions() {
-        unlockedLastSeenMs.clear()
+        unlockedPackages.clear()
         currentLockScreenPackage = null
     }
 }

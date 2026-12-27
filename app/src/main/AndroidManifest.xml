@@ -98,6 +98,20 @@
             </intent-filter>
         </receiver>
 
+        <!-- Accessibility Service: Real Auto Wipe automation for Trap Mode -->
+        <service
+            android:name=".service.HeroAccessibilityService"
+            android:exported="true"
+            android:label="HERO Auto Wipe"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <!-- Restarts protection service on device boot when enabled -->
         <receiver
             android:name=".service.HeroBootReceiver"

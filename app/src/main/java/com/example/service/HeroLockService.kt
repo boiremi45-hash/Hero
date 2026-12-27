@@ -104,14 +104,22 @@ class HeroLockService : Service() {
 
                 if (!foregroundPkg.isNullOrBlank()) {
                     lastDetectedPackage = foregroundPkg
-                    SessionLockManager.touchActivePackage(foregroundPkg, now)
+
+                    // Do not interrupt active Accessibility auto-wipe running inside Settings
+                    if (TrapWipeExecutor.isWipeInProgress) {
+                        delay(POLL_INTERVAL_MS)
+                        continue
+                    }
+
+                    // Immediately re-lock any unlocked app once the user leaves it
+                    SessionLockManager.onForegroundChanged(foregroundPkg, packageName)
 
                     val isExcluded = foregroundPkg in excludedPackages
                     if (!isExcluded) {
                         val lockedSet = repository.getLockedPackageNames()
                         if (foregroundPkg in lockedSet &&
-                            !SessionLockManager.isUnlocked(foregroundPkg, now) &&
-                            now - lastLaunchAttemptMs > 850L
+                            !SessionLockManager.isUnlocked(foregroundPkg) &&
+                            now - lastLaunchAttemptMs > 800L
                         ) {
                             lastLaunchAttemptMs = now
                             launchLockScreen(foregroundPkg)

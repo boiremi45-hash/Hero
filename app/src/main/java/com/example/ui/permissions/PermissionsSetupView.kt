@@ -14,11 +14,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.QueryStats
-import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -82,6 +82,20 @@ fun PermissionChecklistCards(
             }
         )
 
+        // Real Auto Wipe Mode (Accessibility Service)
+        PermissionRowCard(
+            icon = Icons.Outlined.AccessibilityNew,
+            title = "Auto Wipe Mode (Accessibility)",
+            description = "Required for automatic multi-step App Info wipe (Storage -> Clear storage -> Delete) on the 5th Continue tap.",
+            isGranted = status.accessibilityEnabled,
+            isOptional = false,
+            buttonLabel = if (status.accessibilityEnabled) "Open Settings" else "Open Settings",
+            testTag = "perm_accessibility",
+            onClick = {
+                runCatching { context.startActivity(PermissionChecker.accessibilitySettingsIntent()) }
+            }
+        )
+
         PermissionRowCard(
             icon = Icons.Outlined.NotificationsActive,
             title = "Notifications & Service",
@@ -102,7 +116,7 @@ fun PermissionChecklistCards(
         PermissionRowCard(
             icon = Icons.Outlined.AdminPanelSettings,
             title = "Device Admin (Optional)",
-            description = "Allows HERO to lock your device screen immediately if Trap Mode is triggered.",
+            description = "Optional: locks the phone screen AFTER Auto Wipe finishes. Does not replace Auto Wipe.",
             isGranted = status.deviceAdminActive,
             isOptional = true,
             buttonLabel = if (status.deviceAdminActive) "Active" else "Enable Admin",
@@ -113,39 +127,6 @@ fun PermissionChecklistCards(
                 }
             }
         )
-
-        // Compliant note explaining why Accessibility Service is omitted in favor of guided App Info flow
-        HeroCard(highlighted = false) {
-            Row(verticalAlignment = Alignment.Top) {
-                Icon(
-                    imageVector = Icons.Outlined.Security,
-                    contentDescription = "Guided wipe mode",
-                    tint = HeroGold,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "Guided Wipe Mode",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = HeroIvory
-                        )
-                        StatusPill(label = "READY", isActive = false, isWarning = true)
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Uses zero-permission App Info redirect and optional Device Admin lock instead of Accessibility Service automation for Play Creator Program compliance.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HeroMutedText
-                    )
-                }
-            }
-        }
     }
 }
 

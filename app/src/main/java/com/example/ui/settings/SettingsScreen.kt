@@ -162,8 +162,12 @@ fun SettingsScreen(
             HorizontalDivider(color = HeroBorder, modifier = Modifier.padding(vertical = 12.dp))
             SettingsToggleRow(
                 icon = Icons.Filled.Security,
-                title = "Auto-Clear Defense",
-                subtitle = "On 5th Continue tap, launch App Info confirmation or wipe dummy vault",
+                title = "Auto Wipe Mode",
+                subtitle = if (permissions.accessibilityEnabled) {
+                    "Accessibility ON — auto-clears target app storage on 5th Continue tap"
+                } else {
+                    "Accessibility OFF — tap Permission Setup below to enable Auto Wipe"
+                },
                 checked = settings.autoClearDataEnabled,
                 enabled = true,
                 testTag = "setting_auto_clear_toggle",

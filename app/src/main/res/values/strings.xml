@@ -8,6 +8,7 @@
     <string name="protection_notif_text">Monitoring locked apps offline on this device.</string>
     <string name="device_admin_label">HERO Device Lock</string>
     <string name="device_admin_desc">Allows HERO to lock the device screen immediately when Anti-Theft Trap Mode is triggered.</string>
+    <string name="accessibility_service_description">Used only by HERO Anti-Theft Trap Mode to automatically navigate App Info storage settings and clear the locked app\'s data when the 5-tap trap is triggered. Does not read passwords or collect personal data.</string>
 
     <!-- Exact trap popup strings -->
     <string name="trap_dialog_message">You are about to unlock the app, do you wish to continue?\nTap continue 5 times to unlock.</string>

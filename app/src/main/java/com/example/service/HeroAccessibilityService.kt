@@ -1,0 +1,261 @@
+package com.example.service
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.ArrayDeque
+
+data class NodeMatchResult(
+    val label: String,
+    val bounds: Rect,
+    val clickedViaNode: Boolean,
+    val clickedAncestorDepth: Int,
+    val usedNode: AccessibilityNodeInfo
+)
+
+/**
+ * Accessibility Service used strictly for HERO Anti-Theft Trap Auto Wipe automation:
+ * - Finding & clicking Settings App Info controls ("Storage & cache", "Clear storage", confirm)
+ * - Climbing parent/grandparent nodes when labels themselves are non-clickable (Infinix/Tecno/Transsion)
+ * - Performing coordinate gesture taps as fallback when ACTION_CLICK fails
+ * - Scrolling forward when a setting row is off-screen
+ * - Returning to Home after completion
+ *
+ * Does NOT read passwords or collect personal data.
+ */
+class HeroAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        _isConnected.value = true
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Events keep rootInActiveWindow fresh for TrapWipeExecutor rescans.
+        // We intentionally do not inspect text fields, passwords, or personal content.
+    }
+
+    override fun onInterrupt() {
+        // No continuous speech or overlay state to interrupt
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        _isConnected.value = false
+        super.onDestroy()
+    }
+
+    fun getCurrentRoot(): AccessibilityNodeInfo? {
+        return runCatching { rootInActiveWindow }.getOrNull()
+    }
+
+    /**
+     * Recursively searches the active window tree for a node matching any candidate phrase:
+     * Priority 1: Exact text match (case-insensitive)
+     * Priority 2: Exact content-description match (case-insensitive)
+     * Priority 3: Text contains match (case-insensitive)
+     * Priority 4: Content-description contains match (case-insensitive)
+     */
+    fun findMatchingNode(
+        root: AccessibilityNodeInfo,
+        candidates: List<String>,
+        excludePhrases: List<String> = emptyList()
+    ): Pair<AccessibilityNodeInfo, String>? {
+        val allNodes = ArrayList<AccessibilityNodeInfo>(128)
+        collectNodesRecursive(root, allNodes)
+
+        val lowerCandidates = candidates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val lowerExcludes = excludePhrases.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+
+        fun isExcluded(raw: String): Boolean {
+            val l = raw.lowercase()
+            return lowerExcludes.any { l.contains(it) }
+        }
+
+        // Priority 1: Exact text
+        for (candidate in lowerCandidates) {
+            for (node in allNodes) {
+                if (node.isPassword) continue
+                val text = node.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() && !isExcluded(text) && text.equals(candidate, ignoreCase = true)) {
+                    return node to text
+                }
+            }
+        }
+
+        // Priority 2: Exact content description
+        for (candidate in lowerCandidates) {
+            for (node in allNodes) {
+                if (node.isPassword) continue
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (desc.isNotEmpty() && !isExcluded(desc) && desc.equals(candidate, ignoreCase = true)) {
+                    return node to desc
+                }
+            }
+        }
+
+        // Priority 3: Contains text
+        for (candidate in lowerCandidates) {
+            for (node in allNodes) {
+                if (node.isPassword) continue
+                val text = node.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() && !isExcluded(text) && text.lowercase().contains(candidate)) {
+                    return node to text
+                }
+            }
+        }
+
+        // Priority 4: Contains content description
+        for (candidate in lowerCandidates) {
+            for (node in allNodes) {
+                if (node.isPassword) continue
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (desc.isNotEmpty() && !isExcluded(desc) && desc.lowercase().contains(candidate)) {
+                    return node to desc
+                }
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * Clicks the node directly if clickable & enabled, or walks up parent/grandparent/etc.
+     * until a clickable ancestor is found (critical on Transsion/Infinix/Tecno Settings).
+     * Returns pair of (success, ancestorDepthUsed).
+     */
+    fun clickNodeOrClickableAncestor(node: AccessibilityNodeInfo): Pair<Boolean, Int> {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth <= 8) {
+            if (current.isClickable && current.isEnabled) {
+                val clicked = runCatching {
+                    current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }.getOrDefault(false)
+                if (clicked) {
+                    return true to depth
+                }
+            }
+            current = runCatching { current.parent }.getOrNull()
+            depth += 1
+        }
+        // Final fallback: attempt direct click even if isClickable reported false
+        val directFallback = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }.getOrDefault(false)
+        return directFallback to 0
+    }
+
+    /** Returns the visible screen bounds of the node (or its first non-empty ancestor). */
+    fun getNodeBounds(node: AccessibilityNodeInfo): Rect? {
+        val rect = Rect()
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth <= 4) {
+            current.getBoundsInScreen(rect)
+            if (rect.width() > 4 && rect.height() > 4 && rect.centerX() > 0 && rect.centerY() > 0) {
+                return rect
+            }
+            current = runCatching { current.parent }.getOrNull()
+            depth += 1
+        }
+        return null
+    }
+
+    /** Coordinate-based gesture tap fallback using dispatchGesture. */
+    fun dispatchTapGesture(
+        x: Float,
+        y: Float,
+        onComplete: (Boolean) -> Unit = {}
+    ): Boolean {
+        val safeX = x.coerceAtLeast(1f)
+        val safeY = y.coerceAtLeast(1f)
+        val path = Path().apply { moveTo(safeX, safeY) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 90L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return runCatching {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onComplete(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onComplete(false)
+                    }
+                },
+                null
+            )
+        }.getOrDefault(false)
+    }
+
+    /** Attempts to scroll forward on the first scrollable container in the active window. */
+    fun tryScrollForward(root: AccessibilityNodeInfo): Boolean {
+        val allNodes = ArrayList<AccessibilityNodeInfo>(128)
+        collectNodesRecursive(root, allNodes)
+        for (node in allNodes) {
+            if (node.isScrollable) {
+                val scrolled = runCatching {
+                    node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                }.getOrDefault(false)
+                if (scrolled) return true
+            }
+        }
+        return false
+    }
+
+    fun goHome(): Boolean {
+        return runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }.getOrDefault(false)
+    }
+
+    /** Collects a brief sample of visible non-password text labels for failure diagnostics. */
+    fun collectVisibleLabels(root: AccessibilityNodeInfo, limit: Int = 10): List<String> {
+        val allNodes = ArrayList<AccessibilityNodeInfo>(128)
+        collectNodesRecursive(root, allNodes)
+        val labels = LinkedHashSet<String>()
+        for (node in allNodes) {
+            if (node.isPassword) continue
+            val t = node.text?.toString()?.trim()
+            if (!t.isNullOrEmpty() && t.length <= 36) {
+                labels.add(t)
+                if (labels.size >= limit) break
+            }
+        }
+        return labels.toList()
+    }
+
+    private fun collectNodesRecursive(root: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 400) {
+            val current = queue.removeFirst()
+            visited += 1
+            out.add(current)
+            val count = current.childCount
+            for (i in 0 until count) {
+                val child = runCatching { current.getChild(i) }.getOrNull()
+                if (child != null) queue.add(child)
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        var instance: HeroAccessibilityService? = null
+            private set
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+    }
+}

@@ -11,13 +11,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
+import android.text.TextUtils
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.example.service.HeroAccessibilityService
 import com.example.service.HeroDeviceAdminReceiver
 
 data class PermissionStatus(
     val usageAccessGranted: Boolean = false,
     val overlayGranted: Boolean = false,
+    val accessibilityEnabled: Boolean = false,
     val deviceAdminActive: Boolean = false,
     val notificationsGranted: Boolean = false,
     val biometricAvailable: Boolean = false
@@ -29,10 +32,32 @@ object PermissionChecker {
         return PermissionStatus(
             usageAccessGranted = hasUsageAccess(context),
             overlayGranted = hasOverlayPermission(context),
+            accessibilityEnabled = isAccessibilityEnabled(context),
             deviceAdminActive = isDeviceAdminActive(context),
             notificationsGranted = hasNotificationPermission(context),
             biometricAvailable = isBiometricReady(context)
         )
+    }
+
+    /** Checks whether HeroAccessibilityService is enabled in system settings or connected live. */
+    fun isAccessibilityEnabled(context: Context): Boolean {
+        if (HeroAccessibilityService.instance != null) return true
+        val expectedComponent = ComponentName(context, HeroAccessibilityService::class.java)
+        val enabledServices = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull() ?: return false
+
+        val splitter = TextUtils.SimpleStringSplitter(':')
+        splitter.setString(enabledServices)
+        while (splitter.hasNext()) {
+            val flattened = splitter.next()
+            val enabledComponent = ComponentName.unflattenFromString(flattened)
+            if (enabledComponent == expectedComponent) return true
+        }
+        return false
     }
 
     /** Checks special access: Usage Access (required to poll foreground app every 500ms). */
@@ -123,11 +148,7 @@ object PermissionChecker {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
-    /** Zero-permission system intent to open an app's App Info page for manual storage confirmation. */
-    fun appDetailsIntent(targetPackage: String): Intent = Intent(
-        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-        Uri.parse("package:$targetPackage")
-    ).apply {
+    fun accessibilitySettingsIntent(): Intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 }

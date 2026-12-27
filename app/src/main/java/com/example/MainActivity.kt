@@ -443,7 +443,9 @@ private fun HeroMainShell(
                         composable(HeroRoutes.INTRUDERS) {
                             IntruderLogScreen(
                                 logs = intruderLogs,
-                                onClearLogs = viewModel::clearIntruderLogs
+                                debugLogs = debugLogs,
+                                onClearLogs = viewModel::clearIntruderLogs,
+                                onClearDebugLogs = viewModel::clearDebugLogs
                             )
                         }
                         composable(HeroRoutes.SETTINGS) {

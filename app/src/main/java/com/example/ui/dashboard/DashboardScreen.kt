@@ -84,7 +84,7 @@ fun DashboardScreen(
     onOpenLogs: () -> Unit,
     onOpenTestTrap: () -> Unit
 ) {
-    val missingCorePerms = (!permissions.usageAccessGranted || !permissions.overlayGranted)
+    val missingCorePerms = (!permissions.usageAccessGranted || !permissions.overlayGranted || !permissions.accessibilityEnabled)
     val statusColor by animateColorAsState(
         targetValue = if (settings.protectionEnabled && !missingCorePerms) HeroGold else HeroMutedText,
         label = "shield_status_color"
@@ -254,7 +254,7 @@ fun DashboardScreen(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "Grant Usage Access and Overlay so HERO can detect & lock apps instantly.",
+                            text = "Grant Usage Access, Overlay, and Accessibility Auto Wipe so HERO locks and protects apps fully.",
                             style = MaterialTheme.typography.bodySmall,
                             color = HeroMutedText
                         )
