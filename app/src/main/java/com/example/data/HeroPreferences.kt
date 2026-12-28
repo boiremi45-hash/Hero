@@ -9,6 +9,27 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 
+enum class TrapAction {
+    WIPE,
+    UNINSTALL;
+
+    companion object {
+        fun fromName(name: String?): TrapAction {
+            return if (name.equals(UNINSTALL.name, ignoreCase = true)) UNINSTALL else WIPE
+        }
+    }
+}
+
+data class TrapPendingState(
+    val pending: Boolean = false,
+    val targetPackage: String = "",
+    val targetAppName: String = "",
+    val action: TrapAction = TrapAction.WIPE,
+    val currentStep: String = "",
+    val startTimeMs: Long = 0L,
+    val sessionId: String = ""
+)
+
 data class HeroSettingsSnapshot(
     val onboardingDone: Boolean = false,
     val realPinLength: Int = 4,
@@ -19,6 +40,8 @@ data class HeroSettingsSnapshot(
     val biometricEnabled: Boolean = false,
     val revealPinTrapEnabled: Boolean = true,
     val autoClearDataEnabled: Boolean = true,
+    val trapAction: TrapAction = TrapAction.WIPE,
+    val trapPending: TrapPendingState = TrapPendingState(),
     val safeTestModeEnabled: Boolean = false,
     val dummyAppRecords: Int = 12,
     val dummyLastWipedAt: Long = 0L,
@@ -43,12 +66,73 @@ class HeroPreferences(context: Context) {
         biometricEnabled = prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false),
         revealPinTrapEnabled = prefs.getBoolean(KEY_REVEAL_PIN_TRAP, true),
         autoClearDataEnabled = prefs.getBoolean(KEY_AUTO_CLEAR_DATA, true),
+        trapAction = TrapAction.fromName(prefs.getString(KEY_TRAP_ACTION, TrapAction.WIPE.name)),
+        trapPending = readTrapPending(),
         safeTestModeEnabled = prefs.getBoolean(KEY_SAFE_TEST_MODE, false),
         dummyAppRecords = prefs.getInt(KEY_DUMMY_RECORDS, 12),
         dummyLastWipedAt = prefs.getLong(KEY_DUMMY_WIPED_AT, 0L),
         wrongAttemptsStreak = prefs.getInt(KEY_WRONG_STREAK, 0),
         lockoutUntilMs = prefs.getLong(KEY_LOCKOUT_UNTIL, 0L)
     )
+
+    fun readTrapPending(): TrapPendingState = TrapPendingState(
+        pending = prefs.getBoolean(KEY_TRAP_PENDING, false),
+        targetPackage = prefs.getString(KEY_TRAP_TARGET_PKG, "") ?: "",
+        targetAppName = prefs.getString(KEY_TRAP_TARGET_NAME, "") ?: "",
+        action = TrapAction.fromName(prefs.getString(KEY_TRAP_PENDING_ACTION, TrapAction.WIPE.name)),
+        currentStep = prefs.getString(KEY_TRAP_CURRENT_STEP, "") ?: "",
+        startTimeMs = prefs.getLong(KEY_TRAP_START_TIME, 0L),
+        sessionId = prefs.getString(KEY_TRAP_SESSION_ID, "") ?: ""
+    )
+
+    fun isTrapPending(): Boolean = prefs.getBoolean(KEY_TRAP_PENDING, false)
+
+    fun saveTrapPending(
+        targetPackage: String,
+        targetAppName: String,
+        action: TrapAction,
+        currentStep: String,
+        sessionId: String,
+        startTimeMs: Long = System.currentTimeMillis()
+    ) {
+        prefs.edit()
+            .putBoolean(KEY_TRAP_PENDING, true)
+            .putString(KEY_TRAP_TARGET_PKG, targetPackage)
+            .putString(KEY_TRAP_TARGET_NAME, targetAppName)
+            .putString(KEY_TRAP_PENDING_ACTION, action.name)
+            .putString(KEY_TRAP_CURRENT_STEP, currentStep)
+            .putLong(KEY_TRAP_START_TIME, startTimeMs)
+            .putString(KEY_TRAP_SESSION_ID, sessionId)
+            .apply()
+        notifyChanged()
+    }
+
+    fun updateTrapPendingStep(stepName: String, actionOverride: TrapAction? = null) {
+        val editor = prefs.edit().putString(KEY_TRAP_CURRENT_STEP, stepName)
+        if (actionOverride != null) {
+            editor.putString(KEY_TRAP_PENDING_ACTION, actionOverride.name)
+        }
+        editor.apply()
+        notifyChanged()
+    }
+
+    fun clearTrapPending() {
+        prefs.edit()
+            .putBoolean(KEY_TRAP_PENDING, false)
+            .remove(KEY_TRAP_TARGET_PKG)
+            .remove(KEY_TRAP_TARGET_NAME)
+            .remove(KEY_TRAP_PENDING_ACTION)
+            .remove(KEY_TRAP_CURRENT_STEP)
+            .remove(KEY_TRAP_START_TIME)
+            .remove(KEY_TRAP_SESSION_ID)
+            .apply()
+        notifyChanged()
+    }
+
+    fun setTrapAction(action: TrapAction) {
+        prefs.edit().putString(KEY_TRAP_ACTION, action.name).apply()
+        notifyChanged()
+    }
 
     private fun notifyChanged() {
         _settingsFlow.value = readSnapshot()
@@ -208,6 +292,14 @@ class HeroPreferences(context: Context) {
         private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
         private const val KEY_REVEAL_PIN_TRAP = "reveal_pin_trap"
         private const val KEY_AUTO_CLEAR_DATA = "auto_clear_data"
+        private const val KEY_TRAP_ACTION = "trap_action"
+        private const val KEY_TRAP_PENDING = "trap_pending"
+        private const val KEY_TRAP_TARGET_PKG = "trap_target_pkg"
+        private const val KEY_TRAP_TARGET_NAME = "trap_target_name"
+        private const val KEY_TRAP_PENDING_ACTION = "trap_pending_action"
+        private const val KEY_TRAP_CURRENT_STEP = "trap_current_step"
+        private const val KEY_TRAP_START_TIME = "trap_start_time"
+        private const val KEY_TRAP_SESSION_ID = "trap_session_id"
         private const val KEY_SAFE_TEST_MODE = "safe_test_mode"
         private const val KEY_DUMMY_RECORDS = "dummy_records"
         private const val KEY_DUMMY_WIPED_AT = "dummy_wiped_at"

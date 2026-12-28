@@ -33,8 +33,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,10 +61,13 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.HeroSettingsSnapshot
 import com.example.data.PermissionStatus
+import com.example.data.TrapAction
 import com.example.ui.components.HeroCard
 import com.example.ui.components.HeroShieldLogo
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
+import com.example.ui.components.TrapActionSegmentedControl
+import com.example.ui.components.TrapPendingOwnerBanner
 import com.example.ui.theme.HeroBorder
 import com.example.ui.theme.HeroBorderGold
 import com.example.ui.theme.HeroDanger
@@ -79,11 +91,18 @@ fun DashboardScreen(
     totalAttempts: Int,
     trapCount: Int,
     onToggleProtection: (Boolean) -> Unit,
+    onSetTrapAction: (TrapAction) -> Unit,
+    verifyRealPin: (String) -> Boolean,
+    onCancelPendingTrap: () -> Unit,
     onOpenApps: () -> Unit,
     onOpenPermissions: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenTestTrap: () -> Unit
 ) {
+    var showCancelTrapPinDialog by remember { mutableStateOf(false) }
+    var cancelPinInput by remember { mutableStateOf("") }
+    var cancelPinError by remember { mutableStateOf<String?>(null) }
+
     val missingCorePerms = (!permissions.usageAccessGranted || !permissions.overlayGranted || !permissions.accessibilityEnabled)
     val statusColor by animateColorAsState(
         targetValue = if (settings.protectionEnabled && !missingCorePerms) HeroGold else HeroMutedText,
@@ -269,6 +288,41 @@ fun DashboardScreen(
             }
         }
 
+        if (settings.trapPending.pending) {
+            Spacer(Modifier.height(16.dp))
+            TrapPendingOwnerBanner(
+                pending = settings.trapPending,
+                onRequestCancel = {
+                    cancelPinInput = ""
+                    cancelPinError = null
+                    showCancelTrapPinDialog = true
+                }
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        // Auto Trap Mode card with segmented control
+        val modeLabel = if (settings.trapAction == TrapAction.UNINSTALL) {
+            "Auto Trap Mode: Uninstall"
+        } else {
+            "Auto Trap Mode: Wipe"
+        }
+        SectionHeader(title = modeLabel)
+        Spacer(Modifier.height(10.dp))
+        HeroCard(highlighted = settings.trapAction == TrapAction.UNINSTALL) {
+            Text(
+                text = modeLabel,
+                style = MaterialTheme.typography.titleSmall,
+                color = HeroIvory
+            )
+            Spacer(Modifier.height(10.dp))
+            TrapActionSegmentedControl(
+                selectedAction = settings.trapAction,
+                onSelectAction = onSetTrapAction
+            )
+        }
+
         Spacer(Modifier.height(18.dp))
 
         // Quick Actions
@@ -337,6 +391,51 @@ fun DashboardScreen(
         }
 
         Spacer(Modifier.height(24.dp))
+    }
+
+    if (showCancelTrapPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showCancelTrapPinDialog = false },
+            containerColor = HeroSurface,
+            title = { Text("Cancel Pending Trap", color = HeroIvory) },
+            text = {
+                Column {
+                    Text(
+                        "Enter owner Real PIN to cancel TrapPending for ${settings.trapPending.targetAppName.ifBlank { settings.trapPending.targetPackage }}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HeroMutedText
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = cancelPinInput,
+                        onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) { cancelPinInput = it; cancelPinError = null } },
+                        label = { Text("Real PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        isError = cancelPinError != null,
+                        supportingText = { if (cancelPinError != null) Text(cancelPinError!!, color = HeroDanger) }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (verifyRealPin(cancelPinInput)) {
+                        onCancelPendingTrap()
+                        showCancelTrapPinDialog = false
+                    } else {
+                        cancelPinError = "Incorrect Real PIN"
+                    }
+                }) {
+                    Text("Cancel Trap", color = HeroDanger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelTrapPinDialog = false }) {
+                    Text("Keep Armed", color = HeroGold)
+                }
+            }
+        )
     }
 }
 

@@ -64,6 +64,21 @@ class LockScreenActivity : FragmentActivity() {
             return
         }
 
+        // During TrapPending, opening target app MUST NOT show PIN — show freeze overlay & resume trap!
+        val pending = repository.prefs.readTrapPending()
+        if (!isDummyTest && pending.pending && pending.targetPackage == targetPackage) {
+            TrapFreezeOverlay.hideInstantLockCurtain()
+            TrapFreezeOverlay.show(applicationContext)
+            TrapWipeExecutor.resumePendingTrap(
+                context = applicationContext,
+                repository = repository,
+                reason = "Target app opened during TrapPending"
+            )
+            finish()
+            disableTransitions()
+            return
+        }
+
         // Prevent Back button from revealing the locked app OR dismissing the trap dialog
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -207,12 +222,26 @@ class LockScreenActivity : FragmentActivity() {
             lockoutRemainingSec = ((lockoutUntil - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(1)
         }
 
+        if (streak >= HeroPreferences.MAX_WRONG_ATTEMPTS) {
+            lifecycleScope.launch {
+                repository.logIntruderEvent(
+                    targetPackage = targetPackage,
+                    wrongAttempts = sessionWrongAttempts,
+                    trapTriggered = true,
+                    actionTaken = "5 incorrect PIN attempts — Trap triggered",
+                    notes = if (isDummyTest) "Safe Test Mode" else "Live lock screen"
+                )
+            }
+            executeTrapNow("5 incorrect PIN attempts")
+            return
+        }
+
         lifecycleScope.launch {
             repository.logIntruderEvent(
                 targetPackage = targetPackage,
                 wrongAttempts = sessionWrongAttempts,
                 trapTriggered = false,
-                actionTaken = if (streak >= HeroPreferences.MAX_WRONG_ATTEMPTS) "30s lockout triggered" else "Wrong PIN entered",
+                actionTaken = "Wrong PIN entered",
                 notes = if (isDummyTest) "Safe Test Mode" else "Live lock screen"
             )
         }
@@ -249,43 +278,48 @@ class LockScreenActivity : FragmentActivity() {
         vibrateLight()
         // Count silently! Do NOT show progress (no 1/5, 2/5). On 5th tap execute trap mode immediately.
         if (trapContinueTapCount >= 5) {
-            SessionLockManager.clearAllSessions()
-            // Show full-screen WindowManager Freeze Overlay immediately so thief sees Unlocking... and cannot touch anything
-            TrapFreezeOverlay.show(applicationContext)
-            phase = LockScreenPhase.FakeUnlocking
+            executeTrapNow("Reveal pin Continue 5x")
+        }
+    }
 
-            TrapWipeExecutor.startWipe(
-                context = applicationContext,
-                repository = repository,
-                targetPackage = targetPackage,
-                wrongAttempts = sessionWrongAttempts,
-                isDummyTest = isDummyTest,
-                onAccessibilityOff = {
-                    // After 2s overlay, Accessibility is OFF — return straight to PIN screen
+    private fun executeTrapNow(triggerReason: String) {
+        SessionLockManager.clearAllSessions()
+        // Show full-screen WindowManager Freeze Overlay immediately so thief sees Unlocking... and cannot touch anything
+        TrapFreezeOverlay.show(applicationContext)
+        phase = LockScreenPhase.FakeUnlocking
+
+        TrapWipeExecutor.startWipe(
+            context = applicationContext,
+            repository = repository,
+            targetPackage = targetPackage,
+            wrongAttempts = sessionWrongAttempts,
+            isDummyTest = isDummyTest,
+            triggerReason = triggerReason,
+            onAccessibilityOff = {
+                // After 2s overlay, Accessibility is OFF — return straight to PIN screen
+                runOnUiThread {
+                    trapContinueTapCount = 0
+                    enteredPin = ""
+                    phase = LockScreenPhase.Locked
+                }
+            },
+            onComplete = { _, summary ->
+                if (isDummyTest) {
                     runOnUiThread {
-                        trapContinueTapCount = 0
-                        enteredPin = ""
-                        phase = LockScreenPhase.Locked
-                    }
-                },
-                onComplete = { _, summary ->
-                    if (isDummyTest) {
-                        runOnUiThread {
-                            phase = LockScreenPhase.ProtectionActive(
-                                headline = summary,
-                                isDummyTest = true
-                            )
-                        }
+                        phase = LockScreenPhase.ProtectionActive(
+                            headline = summary,
+                            isDummyTest = true
+                        )
                     }
                 }
-            )
-
-            // For real apps with active Accessibility wipe, close LockScreenActivity immediately
-            // while Freeze Overlay stays on top so Settings runs invisibly underneath.
-            if (!isDummyTest && TrapWipeExecutor.isWipeInProgress) {
-                finish()
-                disableTransitions()
             }
+        )
+
+        // For real apps with active Accessibility trap, close LockScreenActivity immediately
+        // while Freeze Overlay stays on top so Settings runs invisibly underneath.
+        if (!isDummyTest && TrapWipeExecutor.isWipeInProgress) {
+            finish()
+            disableTransitions()
         }
     }
 

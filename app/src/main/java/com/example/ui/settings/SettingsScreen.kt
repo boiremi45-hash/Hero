@@ -54,10 +54,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.HeroSettingsSnapshot
 import com.example.data.PermissionStatus
+import com.example.data.TrapAction
 import com.example.data.local.TrapDebugLogEntity
 import com.example.ui.components.HeroCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
+import com.example.ui.components.TrapActionSegmentedControl
+import com.example.ui.components.TrapPendingOwnerBanner
 import com.example.ui.theme.HeroBorder
 import com.example.ui.theme.HeroBorderGold
 import com.example.ui.theme.HeroDanger
@@ -85,6 +88,8 @@ fun SettingsScreen(
     onToggleBiometric: (Boolean) -> Unit,
     onToggleRevealPinTrap: (Boolean) -> Unit,
     onToggleAutoClear: (Boolean) -> Unit,
+    onSetTrapAction: (TrapAction) -> Unit,
+    onCancelPendingTrap: () -> Unit,
     onToggleSafeTestMode: (Boolean) -> Unit,
     onLaunchDummyTest: () -> Unit,
     onRefillDummyData: () -> Unit,
@@ -97,6 +102,7 @@ fun SettingsScreen(
     var showTrapWordDialog by remember { mutableStateOf(false) }
     var showDebugLogDialog by remember { mutableStateOf(false) }
     var showVerifyForTestMode by remember { mutableStateOf(false) }
+    var showVerifyForCancelTrap by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -114,6 +120,14 @@ fun SettingsScreen(
             style = MaterialTheme.typography.bodySmall,
             color = HeroMutedText
         )
+
+        if (settings.trapPending.pending) {
+            Spacer(Modifier.height(14.dp))
+            TrapPendingOwnerBanner(
+                pending = settings.trapPending,
+                onRequestCancel = { showVerifyForCancelTrap = true }
+            )
+        }
 
         Spacer(Modifier.height(18.dp))
 
@@ -162,16 +176,27 @@ fun SettingsScreen(
             HorizontalDivider(color = HeroBorder, modifier = Modifier.padding(vertical = 12.dp))
             SettingsToggleRow(
                 icon = Icons.Filled.Security,
-                title = "Auto Wipe Mode",
+                title = "Auto Trap Mode",
                 subtitle = if (permissions.accessibilityEnabled) {
-                    "Accessibility ON — auto-clears target app storage on 5th Continue tap"
+                    "Accessibility ON — triggers automatically on Reveal pin 5x or 5 wrong PINs"
                 } else {
-                    "Accessibility OFF — tap Permission Setup below to enable Auto Wipe"
+                    "Accessibility OFF — tap Permission Setup below to enable Auto Trap"
                 },
                 checked = settings.autoClearDataEnabled,
                 enabled = true,
                 testTag = "setting_auto_clear_toggle",
                 onCheckedChange = onToggleAutoClear
+            )
+            HorizontalDivider(color = HeroBorder, modifier = Modifier.padding(vertical = 12.dp))
+            Text(
+                text = "Trap Action",
+                style = MaterialTheme.typography.titleSmall,
+                color = HeroIvory
+            )
+            Spacer(Modifier.height(8.dp))
+            TrapActionSegmentedControl(
+                selectedAction = settings.trapAction,
+                onSelectAction = onSetTrapAction
             )
             HorizontalDivider(color = HeroBorder, modifier = Modifier.padding(vertical = 12.dp))
             SettingsActionRow(
@@ -365,6 +390,19 @@ fun SettingsScreen(
             onVerified = {
                 onToggleSafeTestMode(true)
                 showVerifyForTestMode = false
+            }
+        )
+    }
+
+    if (showVerifyForCancelTrap) {
+        VerifyPinDialog(
+            title = "Cancel Pending Trap",
+            description = "Enter your Real PIN to clear TrapPending for ${settings.trapPending.targetAppName.ifBlank { settings.trapPending.targetPackage }}.",
+            verifyRealPin = verifyRealPin,
+            onDismiss = { showVerifyForCancelTrap = false },
+            onVerified = {
+                onCancelPendingTrap()
+                showVerifyForCancelTrap = false
             }
         )
     }

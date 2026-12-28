@@ -54,7 +54,7 @@ object TrapFreezeOverlay {
                 ?: return@runOnMain
 
             val view = buildFreezeView(appContext, showSpinner = true)
-            val params = buildOverlayParams(interceptKeys = true)
+            val params = buildOverlayParams()
 
             runCatching {
                 wm.addView(view, params)
@@ -114,7 +114,7 @@ object TrapFreezeOverlay {
                 ?: return@runOnMain
 
             val view = buildFreezeView(appContext, showSpinner = false)
-            val params = buildOverlayParams(interceptKeys = false)
+            val params = buildOverlayParams()
 
             runCatching {
                 wm.addView(view, params)
@@ -145,23 +145,20 @@ object TrapFreezeOverlay {
     }
 
     @Suppress("DEPRECATION")
-    private fun buildOverlayParams(interceptKeys: Boolean): WindowManager.LayoutParams {
+    private fun buildOverlayParams(): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Deliberately NO FLAG_NOT_TOUCHABLE so the overlay consumes all touches & swipes.
-        // Deliberately NO FLAG_NOT_FOCUSABLE when interceptKeys=true so Back key is intercepted.
-        var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        // Required flags: TYPE_APPLICATION_OVERLAY + FLAG_NOT_FOCUSABLE + touch-consuming (NO FLAG_NOT_TOUCHABLE)
+        // Keeps Settings Accessibility windows inspectable while consuming all thief taps/swipes.
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
             WindowManager.LayoutParams.FLAG_FULLSCREEN or
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-
-        if (!interceptKeys) {
-            flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        }
 
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,

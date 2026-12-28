@@ -41,6 +41,13 @@ class HeroRepository(
         }
     }
 
+    suspend fun removeLockedApp(packageName: String) {
+        withContext(Dispatchers.IO) {
+            lockedAppDao.deleteLockedApp(packageName)
+            SessionLockManager.forceRelockPackage(packageName)
+        }
+    }
+
     suspend fun loadInstalledApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val locked = lockedAppDao.getLockedPackageNames().toSet()
         appsProvider.loadLaunchableApps(locked)

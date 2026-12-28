@@ -8,9 +8,11 @@ import com.example.data.HeroSettingsSnapshot
 import com.example.data.InstalledAppInfo
 import com.example.data.PermissionChecker
 import com.example.data.PermissionStatus
+import com.example.data.TrapAction
 import com.example.data.local.IntruderLogEntity
 import com.example.data.local.TrapDebugLogEntity
 import com.example.service.HeroLockService
+import com.example.service.TrapWipeExecutor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -128,6 +130,27 @@ class HeroViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoClearDataEnabled(enabled: Boolean) {
         repository.prefs.setAutoClearDataEnabled(enabled)
+    }
+
+    fun setTrapAction(action: TrapAction) {
+        repository.prefs.setTrapAction(action)
+    }
+
+    fun cancelPendingTrapByOwner() {
+        val pending = repository.prefs.readTrapPending()
+        TrapWipeExecutor.cancelActiveWipe(repository.prefs)
+        repository.prefs.resetWrongAttempts()
+        if (pending.pending) {
+            viewModelScope.launch {
+                repository.logTrapStep(
+                    sessionId = pending.sessionId.ifEmpty { "OWNER" },
+                    stepNumber = 0,
+                    stepTitle = "Trap cancelled by owner",
+                    detail = "Owner verified Real PIN inside HERO Vault and cleared TrapPending for ${pending.targetAppName}.",
+                    status = "INFO"
+                )
+            }
+        }
     }
 
     fun setSafeTestModeEnabled(enabled: Boolean) {

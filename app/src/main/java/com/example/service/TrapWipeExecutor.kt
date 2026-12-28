@@ -2,13 +2,17 @@ package com.example.service
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import com.example.data.HeroPreferences
 import com.example.data.HeroRepository
 import com.example.data.PermissionChecker
 import com.example.data.SessionLockManager
+import com.example.data.TrapAction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,29 +20,31 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 /**
- * Fast, freeze-overlay-protected multi-step Accessibility Auto Wipe Executor.
+ * Persistent Freeze-Overlay Accessibility Trap Executor supporting BOTH:
+ *   - TrapAction.WIPE: App Info -> Storage & cache -> Clear storage -> Delete -> Home
+ *   - TrapAction.UNINSTALL: App Info -> Uninstall -> Confirm -> wait gone/4s -> Home
+ *     (falls back to WIPE automatically if app is a system app or Uninstall isn't found)
  *
- * - Immediately displays TrapFreezeOverlay (full-screen black TYPE_APPLICATION_OVERLAY,
- *   consumes all touches/swipes, intercepts Back) so thief cannot see or interrupt the wipe.
- * - Uses 800ms step delay between rescans (total wipe typically under 4 seconds).
- * - ALWAYS prefers node performAction(ACTION_CLICK) on clickable parent/grandparent
- *   because it works cleanly UNDERNEATH the Freeze Overlay.
- * - Only uses dispatchGesture as a last-resort fallback: hides overlay -> 150ms ->
- *   dispatchGesture -> immediately restores overlay.
- * - Anti-escape watchdog: if user presses Home/Recents during wipe, Accessibility detects
- *   Settings is no longer foreground, reopens App Info, logs "User tried to escape, resuming wipe",
- *   and continues wipe steps.
- * - After Delete confirm -> GLOBAL_ACTION_HOME -> keep overlay 500ms -> hide overlay -> clear session.
- * - If Accessibility is OFF -> keep overlay 2000ms -> hide overlay -> return to PIN -> log "Accessibility OFF".
+ * Anti-escape & lock survival:
+ * - Persists TrapPending in SharedPreferences until Wipe/Uninstall finishes OR owner cancels
+ *   with Real PIN inside HERO Vault.
+ * - Scans accessibilityService.windows list (not just rootInActiveWindow) so Settings works
+ *   underneath the touch-blocking FLAG_NOT_FOCUSABLE Freeze Overlay.
+ * - Uses ACTION_CLICK on clickable parent first; coordinate gesture fallback only after
+ *   3 node failures (hide overlay -> 150ms -> dispatchGesture -> restore overlay immediately).
+ * - If user escapes to Home/Recents/other app -> resumes within 250ms and logs escape package.
  */
 object TrapWipeExecutor {
 
     private const val STEP_DELAY_MS = 800L
+    private const val ESCAPE_RESUME_DELAY_MS = 220L
     private const val HOME_OVERLAY_DISMISS_DELAY_MS = 500L
     private const val ACCESSIBILITY_OFF_OVERLAY_MS = 2000L
-    private const val ESCAPE_REOPEN_THROTTLE_MS = 1000L
-    private const val ESCAPE_GRACE_AFTER_OPEN_MS = 900L
-    private const val MAX_RETRIES = 3
+    private const val UNINSTALL_POLL_INTERVAL_MS = 400L
+    private const val UNINSTALL_MAX_WAIT_MS = 4000L
+    private const val ESCAPE_REOPEN_THROTTLE_MS = 750L
+    private const val ESCAPE_GRACE_AFTER_OPEN_MS = 700L
+    private const val MAX_NODE_RETRIES = 3
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val logScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -47,41 +53,59 @@ object TrapWipeExecutor {
     var isWipeInProgress: Boolean = false
         private set
 
-    private enum class WipeStep {
+    private enum class TrapStep {
+        // WIPE steps
         FIND_STORAGE,
         FIND_CLEAR_STORAGE,
-        FIND_CONFIRM,
+        FIND_CONFIRM_WIPE,
+        // UNINSTALL steps
+        FIND_UNINSTALL,
+        FIND_CONFIRM_UNINSTALL,
+        WAIT_UNINSTALL_DONE,
+        // Common finish step
         FINISH_HOME
     }
 
-    private data class WipeJob(
+    private data class TrapJob(
         val appContext: Context,
         val repository: HeroRepository,
         val sessionId: String,
         val targetPackage: String,
         val appLabel: String,
-        var step: WipeStep = WipeStep.FIND_STORAGE,
+        var action: TrapAction,
+        var step: TrapStep,
         var retryCount: Int = 0,
         var isDummyTest: Boolean = false,
         var lastAppInfoLaunchMs: Long = 0L,
         var lastEscapeReopenMs: Long = 0L,
-        var activeSettingsPackage: String? = null
+        var activeSettingsPackage: String? = null,
+        var uninstallWaitStartMs: Long = 0L,
+        var gestureAttemptedThisStep: Boolean = false
     )
 
-    private var activeJob: WipeJob? = null
+    private var activeJob: TrapJob? = null
     private var activeRunnable: Runnable? = null
 
-    fun cancelActiveWipe() {
+    /** Called ONLY when owner enters Real PIN inside HERO Vault to manually cancel TrapPending. */
+    fun cancelActiveWipe(prefs: HeroPreferences? = null) {
         activeRunnable?.let { mainHandler.removeCallbacks(it) }
         activeRunnable = null
         activeJob = null
+        isWipeInProgress = false
+        prefs?.clearTrapPending()
+        TrapFreezeOverlay.hide()
+    }
+
+    /** Called when AccessibilityService disconnects — keeps TrapPending persisted! */
+    fun pauseForServiceDisconnect() {
+        activeRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeRunnable = null
         isWipeInProgress = false
         TrapFreezeOverlay.hide()
     }
 
     /**
-     * Entry point called immediately on the 5th "Continue" tap.
-     * Shows the Freeze Overlay IMMEDIATELY — no extra waiting before lock screen covers Settings!
+     * Entry point called on 5th "Continue" tap OR 5 incorrect PIN attempts.
      */
     fun startWipe(
         context: Context,
@@ -89,23 +113,24 @@ object TrapWipeExecutor {
         targetPackage: String,
         wrongAttempts: Int,
         isDummyTest: Boolean,
+        triggerReason: String = "Trap triggered",
         onAccessibilityOff: () -> Unit = {},
         onComplete: (success: Boolean, summary: String) -> Unit = { _, _ -> }
     ) {
         val appContext = context.applicationContext
         val sessionId = UUID.randomUUID().toString().take(8).uppercase()
         val appLabel = repository.appsProvider.getAppLabel(targetPackage)
+        val chosenAction = repository.settingsFlow.value.trapAction
 
-        // Immediately clear any unlocked sessions and throw up the Freeze Overlay!
         SessionLockManager.clearAllSessions()
         TrapFreezeOverlay.hideInstantLockCurtain()
         TrapFreezeOverlay.show(appContext)
 
-        // Safe Test Mode: wipe HERO's own local dummy vault records cleanly
+        // Safe Test Mode: wipe HERO's own local dummy vault records cleanly without touching real apps
         if (isDummyTest) {
             isWipeInProgress = true
             val prevCount = repository.settingsFlow.value.dummyAppRecords
-            logStep(repository, sessionId, 1, "Trap triggered (Dummy)", "Safe Test Mode targeting $appLabel ($targetPackage)", "INFO")
+            logStep(repository, sessionId, 1, "Trap triggered (Dummy)", "$triggerReason • Action=${chosenAction.name} • Target=$appLabel", "INFO")
             logIntruder(repository, targetPackage, wrongAttempts, true, "Dummy Vault wiped", "Session $sessionId • Safe Test Mode")
             scheduleDelayed(1400L) {
                 repository.prefs.wipeDummyRecords()
@@ -117,7 +142,7 @@ object TrapWipeExecutor {
             return
         }
 
-        // If Accessibility Service is OFF: keep Freeze Overlay 2s, hide, return to PIN, log "Accessibility OFF"
+        // Check Accessibility Service — if OFF, keep overlay 2s, hide, return to PIN, log "Accessibility OFF"
         val service = HeroAccessibilityService.instance
         if (service == null || !PermissionChecker.isAccessibilityEnabled(appContext)) {
             logStep(
@@ -125,7 +150,7 @@ object TrapWipeExecutor {
                 sessionId,
                 1,
                 "Accessibility OFF",
-                "Cannot auto-wipe $appLabel ($targetPackage): Accessibility Service is OFF. Returning to PIN.",
+                "$triggerReason for $appLabel ($targetPackage), but Accessibility Service is OFF.",
                 "FALLBACK"
             )
             logIntruder(
@@ -145,23 +170,14 @@ object TrapWipeExecutor {
             return
         }
 
-        // Auto-clear disabled in settings
         if (!repository.settingsFlow.value.autoClearDataEnabled) {
             logStep(
                 repository,
                 sessionId,
                 1,
-                "Auto Wipe disabled",
-                "Auto Wipe setting is OFF for $appLabel ($targetPackage). Returning to PIN.",
+                "Auto Trap disabled",
+                "Auto Trap Mode switch is OFF for $appLabel ($targetPackage). Returning to PIN.",
                 "FALLBACK"
-            )
-            logIntruder(
-                repository,
-                targetPackage,
-                wrongAttempts,
-                true,
-                "Auto Wipe disabled",
-                "Session $sessionId • Kept locked"
             )
             scheduleDelayed(ACCESSIBILITY_OFF_OVERLAY_MS) {
                 TrapFreezeOverlay.hide()
@@ -171,109 +187,229 @@ object TrapWipeExecutor {
             return
         }
 
-        // Begin real fast multi-step Accessibility wipe under Freeze Overlay
-        activeRunnable?.let { mainHandler.removeCallbacks(it) }
-        isWipeInProgress = true
+        val initialStep = if (chosenAction == TrapAction.UNINSTALL) {
+            TrapStep.FIND_UNINSTALL
+        } else {
+            TrapStep.FIND_STORAGE
+        }
+
+        // Persist TrapPending in SharedPreferences BEFORE starting!
+        repository.prefs.saveTrapPending(
+            targetPackage = targetPackage,
+            targetAppName = appLabel,
+            action = chosenAction,
+            currentStep = initialStep.name,
+            sessionId = sessionId
+        )
 
         logIntruder(
             repository,
             targetPackage,
             wrongAttempts,
             true,
-            "Auto Wipe started",
-            "Session $sessionId • Freeze overlay active"
+            "Trap ${chosenAction.name} started",
+            "Session $sessionId • $triggerReason"
         )
 
-        val job = WipeJob(
+        val job = TrapJob(
             appContext = appContext,
             repository = repository,
             sessionId = sessionId,
             targetPackage = targetPackage,
             appLabel = appLabel,
-            step = WipeStep.FIND_STORAGE,
+            action = chosenAction,
+            step = initialStep,
             retryCount = 0,
             isDummyTest = false
         )
+        launchOrResumeJob(job, reason = triggerReason, onComplete = onComplete)
+    }
+
+    /**
+     * Automatically resumes a persisted TrapPending after:
+     * - Screen unlock (ACTION_USER_PRESENT)
+     * - Accessibility reconnect
+     * - HERO process/service restart
+     * - User trying to reopen the trapped target app
+     */
+    fun resumePendingTrap(
+        context: Context,
+        repository: HeroRepository,
+        reason: String
+    ) {
+        val pending = repository.prefs.readTrapPending()
+        if (!pending.pending || pending.targetPackage.isBlank()) return
+
+        val appContext = context.applicationContext
+        SessionLockManager.clearAllSessions()
+        TrapFreezeOverlay.hideInstantLockCurtain()
+        TrapFreezeOverlay.show(appContext)
+
+        // If target app was already uninstalled while we were away, complete cleanly!
+        if (pending.action == TrapAction.UNINSTALL && !isPackageInstalled(appContext, pending.targetPackage)) {
+            completeUninstallSuccess(
+                appContext = appContext,
+                repository = repository,
+                sessionId = pending.sessionId.ifEmpty { "RESUME" },
+                targetPackage = pending.targetPackage,
+                appLabel = pending.targetAppName.ifEmpty { pending.targetPackage }
+            )
+            return
+        }
+
+        val service = HeroAccessibilityService.instance
+        if (service == null || !PermissionChecker.isAccessibilityEnabled(appContext)) {
+            logStep(
+                repository,
+                pending.sessionId.ifEmpty { "RESUME" },
+                1,
+                "Resume waiting for Accessibility",
+                "$reason • TrapPending=${pending.targetPackage}, waiting for AccessibilityService.",
+                "INFO"
+            )
+            return
+        }
+
+        val existing = activeJob
+        if (existing != null &&
+            existing.targetPackage == pending.targetPackage &&
+            isWipeInProgress
+        ) {
+            val now = System.currentTimeMillis()
+            if (now - existing.lastEscapeReopenMs < ESCAPE_REOPEN_THROTTLE_MS) return
+            existing.lastEscapeReopenMs = now
+            logStep(
+                repository,
+                existing.sessionId,
+                stepNumberFor(existing.step),
+                reason,
+                "Reopening App Info for ${existing.targetPackage} & continuing ${existing.action.name} (${existing.step.name}).",
+                "INFO"
+            )
+            existing.step = if (existing.action == TrapAction.UNINSTALL) TrapStep.FIND_UNINSTALL else TrapStep.FIND_STORAGE
+            existing.retryCount = 0
+            existing.gestureAttemptedThisStep = false
+            openTargetAppInfo(existing)
+            activeRunnable?.let { mainHandler.removeCallbacks(it) }
+            scheduleDelayed(STEP_DELAY_MS) { runNextStep(existing) { _, _ -> } }
+            return
+        }
+
+        val step = runCatching { TrapStep.valueOf(pending.currentStep) }
+            .getOrDefault(if (pending.action == TrapAction.UNINSTALL) TrapStep.FIND_UNINSTALL else TrapStep.FIND_STORAGE)
+
+        val job = TrapJob(
+            appContext = appContext,
+            repository = repository,
+            sessionId = pending.sessionId.ifEmpty { UUID.randomUUID().toString().take(8).uppercase() },
+            targetPackage = pending.targetPackage,
+            appLabel = pending.targetAppName.ifEmpty { repository.appsProvider.getAppLabel(pending.targetPackage) },
+            action = pending.action,
+            step = if (step == TrapStep.FINISH_HOME) {
+                if (pending.action == TrapAction.UNINSTALL) TrapStep.FIND_UNINSTALL else TrapStep.FIND_STORAGE
+            } else {
+                step
+            },
+            retryCount = 0,
+            isDummyTest = false
+        )
+        launchOrResumeJob(job, reason = reason) { _, _ -> }
+    }
+
+    private fun launchOrResumeJob(
+        job: TrapJob,
+        reason: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        activeRunnable?.let { mainHandler.removeCallbacks(it) }
         activeJob = job
+        isWipeInProgress = true
 
         val opened = openTargetAppInfo(job)
         if (!opened) {
             logStep(
-                repository,
-                sessionId,
+                job.repository,
+                job.sessionId,
                 1,
                 "App Info open failed",
-                "Failed to launch ACTION_APPLICATION_DETAILS_SETTINGS for $targetPackage",
+                "Failed to launch ACTION_APPLICATION_DETAILS_SETTINGS for ${job.targetPackage} ($reason)",
                 "FALLBACK"
             )
-            finishAndCleanup(job, success = false, summary = "Failed to open App Info", delayBeforeHideMs = 400L, onComplete = onComplete)
+            scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
             return
         }
-
-        logStep(
-            repository,
-            sessionId,
-            1,
-            "Trap Step 1 App Info opened",
-            "Freeze overlay active. Opened App Info for $appLabel ($targetPackage). Rescanning in ${STEP_DELAY_MS}ms...",
-            "SUCCESS"
-        )
-
-        scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
-    }
-
-    /**
-     * Called by HeroAccessibilityService.onAccessibilityEvent when foreground window changes.
-     * If the user tries to escape via Home/Recents while wipe is active, reopen App Info immediately!
-     */
-    fun onForegroundPackageObserved(observedPkg: String?) {
-        val job = activeJob ?: return
-        if (!isWipeInProgress || job.isDummyTest || job.step == WipeStep.FINISH_HOME) return
-        if (observedPkg.isNullOrBlank()) return
-
-        val now = System.currentTimeMillis()
-        // Wait brief grace period right after opening App Info
-        if (now - job.lastAppInfoLaunchMs < ESCAPE_GRACE_AFTER_OPEN_MS) return
-
-        // Ignore SystemUI overlay/status transitions or HERO itself (our Freeze Overlay)
-        val lower = observedPkg.lowercase()
-        if (observedPkg == job.appContext.packageName ||
-            lower == "com.android.systemui"
-        ) {
-            return
-        }
-
-        val isSettingsApp = isSettingsPackage(observedPkg, job.activeSettingsPackage)
-        if (isSettingsApp) {
-            job.activeSettingsPackage = observedPkg
-            return
-        }
-
-        // User left Settings during active wipe! Reopen App Info and continue wipe!
-        if (now - job.lastEscapeReopenMs < ESCAPE_REOPEN_THROTTLE_MS) return
-        job.lastEscapeReopenMs = now
 
         logStep(
             job.repository,
             job.sessionId,
-            stepNumberFor(job.step),
-            "User tried to escape, resuming wipe",
-            "Detected foreground switch to $observedPkg during ${job.step.name}. Reopening App Info.",
+            1,
+            "Trap Step 1 App Info opened (${job.action.name})",
+            "$reason • Opened App Info for ${job.appLabel} (${job.targetPackage}). Freeze overlay active.",
+            "SUCCESS"
+        )
+        scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
+    }
+
+    /** Called by Accessibility events OR HeroLockService fast polling when foreground changes. */
+    fun onForegroundPackageObserved(observedPkg: String?, contextOverride: Context? = null, repoOverride: HeroRepository? = null) {
+        if (observedPkg.isNullOrBlank()) return
+        val job = activeJob
+        val appCtx = job?.appContext ?: contextOverride?.applicationContext ?: return
+        val repo = job?.repository ?: repoOverride ?: return
+        val pending = repo.prefs.readTrapPending()
+
+        if (!pending.pending && !isWipeInProgress) return
+        if (job != null && (job.isDummyTest || job.step == TrapStep.FINISH_HOME)) return
+
+        val now = System.currentTimeMillis()
+        if (job != null && now - job.lastAppInfoLaunchMs < ESCAPE_GRACE_AFTER_OPEN_MS) return
+
+        val lower = observedPkg.lowercase()
+        if (observedPkg == appCtx.packageName || lower == "com.android.systemui") return
+
+        if (isSettingsOrInstallerPackage(observedPkg, job?.activeSettingsPackage)) {
+            job?.activeSettingsPackage = observedPkg
+            return
+        }
+
+        // Escape detected! Re-show Freeze Overlay within 300ms, reopen App Info, log escape package!
+        if (job != null) {
+            if (now - job.lastEscapeReopenMs < ESCAPE_REOPEN_THROTTLE_MS) return
+            job.lastEscapeReopenMs = now
+        }
+
+        logStep(
+            repo,
+            pending.sessionId.ifEmpty { job?.sessionId ?: "TRAP" },
+            stepNumberFor(job?.step ?: TrapStep.FIND_STORAGE),
+            "Escape attempt to $observedPkg, resuming trap",
+            "Detected foreground switch to $observedPkg during active trap. Showing overlay & reopening App Info.",
             "INFO"
         )
 
-        TrapFreezeOverlay.show(job.appContext)
-        job.step = WipeStep.FIND_STORAGE
-        job.retryCount = 0
-        openTargetAppInfo(job)
-
+        TrapFreezeOverlay.show(appCtx)
         activeRunnable?.let { mainHandler.removeCallbacks(it) }
-        scheduleDelayed(STEP_DELAY_MS) {
-            runNextStep(job) { _, _ -> }
+        scheduleDelayed(ESCAPE_RESUME_DELAY_MS) {
+            if (job != null) {
+                job.step = if (job.action == TrapAction.UNINSTALL) TrapStep.FIND_UNINSTALL else TrapStep.FIND_STORAGE
+                job.retryCount = 0
+                job.gestureAttemptedThisStep = false
+                repo.prefs.updateTrapPendingStep(job.step.name, job.action)
+                openTargetAppInfo(job)
+                scheduleDelayed(STEP_DELAY_MS) { runNextStep(job) { _, _ -> } }
+            } else {
+                resumePendingTrap(appCtx, repo, "Escape attempt to $observedPkg, resuming trap")
+            }
         }
     }
 
-    private fun isSettingsPackage(pkg: String, knownSettingsPkg: String?): Boolean {
+    fun logLifecycleEvent(repository: HeroRepository, title: String, detail: String, status: String = "INFO") {
+        val pending = repository.prefs.readTrapPending()
+        if (!pending.pending && !isWipeInProgress) return
+        logStep(repository, pending.sessionId.ifEmpty { "TRAP" }, 0, title, detail, status)
+    }
+
+    private fun isSettingsOrInstallerPackage(pkg: String, knownSettingsPkg: String?): Boolean {
         if (knownSettingsPkg != null && pkg == knownSettingsPkg) return true
         val lower = pkg.lowercase()
         return lower.contains("settings") ||
@@ -285,7 +421,7 @@ object TrapWipeExecutor {
             lower == "com.vivo.permissionmanager"
     }
 
-    private fun openTargetAppInfo(job: WipeJob): Boolean {
+    private fun openTargetAppInfo(job: TrapJob): Boolean {
         job.lastAppInfoLaunchMs = System.currentTimeMillis()
         return runCatching {
             val intent = Intent(
@@ -304,31 +440,101 @@ object TrapWipeExecutor {
         }.getOrDefault(false)
     }
 
-    private fun runNextStep(job: WipeJob, onComplete: (Boolean, String) -> Unit) {
+    private fun runNextStep(job: TrapJob, onComplete: (Boolean, String) -> Unit) {
         if (activeJob !== job || !isWipeInProgress) return
+        job.repository.prefs.updateTrapPendingStep(job.step.name, job.action)
 
         val service = HeroAccessibilityService.instance
         if (service == null) {
-            logStep(
-                job.repository,
-                job.sessionId,
-                stepNumberFor(job.step),
-                "Accessibility disconnected",
-                "HeroAccessibilityService became null during ${job.step.name}.",
-                "FALLBACK"
-            )
-            finishAndCleanup(job, success = false, summary = "Accessibility disconnected", delayBeforeHideMs = 400L, onComplete = onComplete)
+            logStep(job.repository, job.sessionId, stepNumberFor(job.step), "Accessibility disconnected", "Waiting for reconnect (TrapPending kept).", "FALLBACK")
+            pauseForServiceDisconnect()
             return
         }
 
-        // Remember active Settings package name for anti-escape detection
-        val rootPkg = service.getCurrentRoot()?.packageName?.toString()
-        if (!rootPkg.isNullOrBlank() && isSettingsPackage(rootPkg, job.activeSettingsPackage)) {
-            job.activeSettingsPackage = rootPkg
-        }
-
         when (job.step) {
-            WipeStep.FIND_STORAGE -> executeFindAndTap(
+            // === UNINSTALL FLOW ===
+            TrapStep.FIND_UNINSTALL -> executeFindAndTap(
+                job = job,
+                service = service,
+                stepNumber = 2,
+                successTitle = "Step 2 Uninstall tapped",
+                candidates = listOf("Uninstall", "Remove app", "Force uninstall"),
+                excludePhrases = listOf("Cancel", "Uninstall updates", "Disable"),
+                allowScroll = true,
+                nextStep = TrapStep.FIND_CONFIRM_UNINSTALL,
+                onExhausted = {
+                    // System app or Uninstall missing -> fallback to WIPE flow!
+                    logStep(
+                        job.repository,
+                        job.sessionId,
+                        2,
+                        "Uninstall not available, wiped instead",
+                        "No usable Uninstall button found for ${job.targetPackage} after $MAX_NODE_RETRIES retries. Falling back to WIPE flow.",
+                        "FALLBACK"
+                    )
+                    job.action = TrapAction.WIPE
+                    job.step = TrapStep.FIND_STORAGE
+                    job.retryCount = 0
+                    job.gestureAttemptedThisStep = false
+                    job.repository.prefs.updateTrapPendingStep(TrapStep.FIND_STORAGE.name, TrapAction.WIPE)
+                    scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
+                },
+                onComplete = onComplete
+            )
+
+            TrapStep.FIND_CONFIRM_UNINSTALL -> executeFindAndTap(
+                job = job,
+                service = service,
+                stepNumber = 3,
+                successTitle = "Step 3 Uninstall confirmed",
+                candidates = listOf("Uninstall", "OK", "Delete", "Confirm", "Yes"),
+                excludePhrases = listOf("Cancel", "Uninstall updates", "Disable"),
+                allowScroll = false,
+                nextStep = TrapStep.WAIT_UNINSTALL_DONE,
+                onExhausted = {
+                    // Fallback to WIPE if confirm dialog never appeared
+                    logStep(
+                        job.repository,
+                        job.sessionId,
+                        3,
+                        "Uninstall not available, wiped instead",
+                        "Uninstall confirm dialog failed for ${job.targetPackage}. Falling back to WIPE flow.",
+                        "FALLBACK"
+                    )
+                    job.action = TrapAction.WIPE
+                    job.step = TrapStep.FIND_STORAGE
+                    job.retryCount = 0
+                    job.gestureAttemptedThisStep = false
+                    job.repository.prefs.updateTrapPendingStep(TrapStep.FIND_STORAGE.name, TrapAction.WIPE)
+                    openTargetAppInfo(job)
+                    scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
+                },
+                onComplete = onComplete
+            )
+
+            TrapStep.WAIT_UNINSTALL_DONE -> {
+                if (job.uninstallWaitStartMs == 0L) {
+                    job.uninstallWaitStartMs = System.currentTimeMillis()
+                }
+                val gone = !isPackageInstalled(job.appContext, job.targetPackage)
+                val elapsed = System.currentTimeMillis() - job.uninstallWaitStartMs
+                if (gone || elapsed >= UNINSTALL_MAX_WAIT_MS) {
+                    completeUninstallSuccess(
+                        appContext = job.appContext,
+                        repository = job.repository,
+                        sessionId = job.sessionId,
+                        targetPackage = job.targetPackage,
+                        appLabel = job.appLabel,
+                        confirmedGone = gone
+                    )
+                    onComplete(true, "Trap Uninstalled ${job.appLabel}")
+                } else {
+                    scheduleDelayed(UNINSTALL_POLL_INTERVAL_MS) { runNextStep(job, onComplete) }
+                }
+            }
+
+            // === WIPE FLOW ===
+            TrapStep.FIND_STORAGE -> executeFindAndTap(
                 job = job,
                 service = service,
                 stepNumber = 2,
@@ -348,11 +554,12 @@ object TrapWipeExecutor {
                     "used in internal"
                 ),
                 allowScroll = true,
-                nextStep = WipeStep.FIND_CLEAR_STORAGE,
+                nextStep = TrapStep.FIND_CLEAR_STORAGE,
+                onExhausted = { failAndRetryHome(job, service, 2, "Storage button not found", onComplete) },
                 onComplete = onComplete
             )
 
-            WipeStep.FIND_CLEAR_STORAGE -> executeFindAndTap(
+            TrapStep.FIND_CLEAR_STORAGE -> executeFindAndTap(
                 job = job,
                 service = service,
                 stepNumber = 3,
@@ -365,54 +572,38 @@ object TrapWipeExecutor {
                     "Erase data",
                     "Clear all data"
                 ),
-                excludePhrases = listOf(
-                    "Clear cache",
-                    "Cache"
-                ),
+                excludePhrases = listOf("Clear cache", "Cache"),
                 allowScroll = true,
-                nextStep = WipeStep.FIND_CONFIRM,
+                nextStep = TrapStep.FIND_CONFIRM_WIPE,
+                onExhausted = { failAndRetryHome(job, service, 3, "Clear storage button not found", onComplete) },
                 onComplete = onComplete
             )
 
-            WipeStep.FIND_CONFIRM -> executeFindAndTap(
+            TrapStep.FIND_CONFIRM_WIPE -> executeFindAndTap(
                 job = job,
                 service = service,
                 stepNumber = 4,
                 successTitle = "Step 4 Confirmed",
-                candidates = listOf(
-                    "Delete",
-                    "Clear",
-                    "OK",
-                    "Confirm",
-                    "Yes",
-                    "Erase"
-                ),
-                excludePhrases = listOf(
-                    "Cancel",
-                    "Clear storage",
-                    "Clear data",
-                    "Clear cache",
-                    "Delete app data?"
-                ),
+                candidates = listOf("Delete", "Clear", "OK", "Confirm", "Yes", "Erase"),
+                excludePhrases = listOf("Cancel", "Clear storage", "Clear data", "Clear cache", "Delete app data?"),
                 allowScroll = false,
-                nextStep = WipeStep.FINISH_HOME,
+                nextStep = TrapStep.FINISH_HOME,
+                onExhausted = { failAndRetryHome(job, service, 4, "Delete confirmation not found", onComplete) },
                 onComplete = onComplete
             )
 
-            WipeStep.FINISH_HOME -> {
+            TrapStep.FINISH_HOME -> {
                 SessionLockManager.clearAllSessions()
+                job.repository.prefs.clearTrapPending()
                 val homeOk = service.goHome()
-                if (!homeOk) {
-                    goHome(job.appContext)
-                }
+                if (!homeOk) goHome(job.appContext)
 
-                // Log wipe success in Intruders + Wipe Debug Log
                 logIntruder(
                     job.repository,
                     job.targetPackage,
                     wrongAttempts = 0,
                     trapTriggered = true,
-                    actionTaken = "Auto Wipe succeeded",
+                    actionTaken = "Trap Wiped ${job.appLabel} ${job.targetPackage}",
                     notes = "Session ${job.sessionId} • Data cleared & returned Home"
                 )
                 logStep(
@@ -420,15 +611,14 @@ object TrapWipeExecutor {
                     job.sessionId,
                     5,
                     "Step 5 Wipe complete",
-                    "Executed GLOBAL_ACTION_HOME. Removing freeze overlay in ${HOME_OVERLAY_DISMISS_DELAY_MS}ms.",
+                    "Trap Wiped ${job.appLabel} (${job.targetPackage}). GLOBAL_ACTION_HOME sent; hiding overlay in ${HOME_OVERLAY_DISMISS_DELAY_MS}ms.",
                     "SUCCESS"
                 )
 
-                // Keep Freeze Overlay 500ms after Home is shown, then remove & optionally lock via Device Admin
                 finishAndCleanup(
                     job = job,
                     success = true,
-                    summary = "Auto wipe complete",
+                    summary = "Trap Wiped ${job.appLabel}",
                     delayBeforeHideMs = HOME_OVERLAY_DISMISS_DELAY_MS,
                     lockDeviceAfterIfEnabled = true,
                     onComplete = onComplete
@@ -437,52 +627,112 @@ object TrapWipeExecutor {
         }
     }
 
+    private fun completeUninstallSuccess(
+        appContext: Context,
+        repository: HeroRepository,
+        sessionId: String,
+        targetPackage: String,
+        appLabel: String,
+        confirmedGone: Boolean = true
+    ) {
+        SessionLockManager.clearAllSessions()
+        repository.prefs.clearTrapPending()
+        logScope.launch { repository.removeLockedApp(targetPackage) }
+
+        val service = HeroAccessibilityService.instance
+        if (service == null || !service.goHome()) {
+            goHome(appContext)
+        }
+
+        val outcomeDetail = if (confirmedGone) {
+            "Package removed & deleted from Locked Apps."
+        } else {
+            "4s post-confirm wait elapsed; cleared TrapPending & removed from Locked Apps."
+        }
+
+        logIntruder(
+            repository,
+            targetPackage,
+            wrongAttempts = 0,
+            trapTriggered = true,
+            actionTaken = "Trap Uninstalled $appLabel $targetPackage",
+            notes = "Session $sessionId • $outcomeDetail"
+        )
+        logStep(
+            repository,
+            sessionId,
+            4,
+            "Step 4 Uninstall complete",
+            "Trap Uninstalled $appLabel ($targetPackage). $outcomeDetail",
+            "SUCCESS"
+        )
+
+        activeRunnable?.let { mainHandler.removeCallbacks(it) }
+        scheduleDelayed(HOME_OVERLAY_DISMISS_DELAY_MS) {
+            TrapFreezeOverlay.hide()
+            activeRunnable = null
+            activeJob = null
+            isWipeInProgress = false
+            SessionLockManager.clearAllSessions()
+        }
+    }
+
     private fun executeFindAndTap(
-        job: WipeJob,
+        job: TrapJob,
         service: HeroAccessibilityService,
         stepNumber: Int,
         successTitle: String,
         candidates: List<String>,
         excludePhrases: List<String>,
         allowScroll: Boolean,
-        nextStep: WipeStep,
+        nextStep: TrapStep,
+        onExhausted: () -> Unit,
         onComplete: (Boolean, String) -> Unit
     ) {
-        val root = service.getCurrentRoot()
-        if (root == null) {
-            handleRetryOrFail(
+        // Scan accessibilityService.windows list FIRST (not just rootInActiveWindow)
+        val rootAndPkg = service.getBestSettingsRoot(job.activeSettingsPackage)
+        if (rootAndPkg == null) {
+            handleRetryOrExhaust(
                 job = job,
                 service = service,
                 stepNumber = stepNumber,
-                reason = "rootInActiveWindow was null",
+                scannedPkg = "null",
+                reason = "No Settings window available in accessibilityService.windows",
                 sampleLabels = emptyList(),
+                onExhausted = onExhausted,
                 onComplete = onComplete
             )
             return
         }
 
+        val (root, scannedPkg) = rootAndPkg
+        if (isSettingsOrInstallerPackage(scannedPkg, job.activeSettingsPackage)) {
+            job.activeSettingsPackage = scannedPkg
+        }
+
         val match = service.findMatchingNode(root, candidates, excludePhrases)
         if (match == null) {
             val sample = service.collectVisibleLabels(root, limit = 8)
-            if (allowScroll && job.retryCount < MAX_RETRIES - 1) {
-                val scrolled = service.tryScrollForward(root)
-                if (scrolled) {
+            if (allowScroll && job.retryCount < MAX_NODE_RETRIES - 1) {
+                if (service.tryScrollForward(root)) {
                     logStep(
                         job.repository,
                         job.sessionId,
                         stepNumber,
-                        "Scrolling to find target",
-                        "Retry ${job.retryCount + 1}/$MAX_RETRIES • Scrolled forward. Visible: ${sample.joinToString(", ")}",
+                        "Scrolling [$scannedPkg]",
+                        "Retry ${job.retryCount + 1}/$MAX_NODE_RETRIES • Scrolled forward. Visible: ${sample.joinToString(", ")}",
                         "INFO"
                     )
                 }
             }
-            handleRetryOrFail(
+            handleRetryOrExhaust(
                 job = job,
                 service = service,
                 stepNumber = stepNumber,
+                scannedPkg = scannedPkg,
                 reason = "No node matched ${candidates.joinToString("/")}",
                 sampleLabels = sample,
+                onExhausted = onExhausted,
                 onComplete = onComplete
             )
             return
@@ -490,104 +740,108 @@ object TrapWipeExecutor {
 
         val (node, matchedLabel) = match
 
-        // PRIMARY: performAction(ACTION_CLICK) on node or clickable parent/grandparent.
-        // Works cleanly UNDERNEATH the Freeze Overlay without hiding it!
+        // PRIMARY: Accessibility node ACTION_CLICK on clickable parent from Settings window
         val (nodeClicked, ancestorDepth) = service.clickNodeOrClickableAncestor(node)
         if (nodeClicked) {
-            val viaNote = if (ancestorDepth == 0) {
-                "ACTION_CLICK direct"
-            } else {
-                "ACTION_CLICK ancestor level $ancestorDepth"
-            }
+            val viaNote = if (ancestorDepth == 0) "ACTION_CLICK direct" else "ACTION_CLICK ancestor L$ancestorDepth"
             logStep(
                 job.repository,
                 job.sessionId,
                 stepNumber,
                 successTitle,
-                "Tapped \"$matchedLabel\" via $viaNote under overlay.",
+                "[$scannedPkg] Tapped \"$matchedLabel\" via $viaNote.",
                 "SUCCESS"
             )
             job.step = nextStep
             job.retryCount = 0
+            job.gestureAttemptedThisStep = false
+            job.uninstallWaitStartMs = 0L
+            job.repository.prefs.updateTrapPendingStep(nextStep.name, job.action)
             scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
             return
         }
 
-        // FALLBACK ONLY: temporarily hide overlay -> wait 150ms -> dispatchGesture -> restore overlay immediately!
-        val bounds = service.getNodeBounds(node)
-        if (bounds != null) {
-            val cx = bounds.centerX().toFloat()
-            val cy = bounds.centerY().toFloat()
-            logStep(
-                job.repository,
-                job.sessionId,
-                stepNumber,
-                "Overlay temporarily hidden for gesture fallback",
-                "ACTION_CLICK failed for \"$matchedLabel\". Hiding overlay 150ms for tap at (${cx.toInt()}, ${cy.toInt()}).",
-                "INFO"
+        // Only use coordinate gesture fallback AFTER 3 node click failures!
+        if (job.retryCount < MAX_NODE_RETRIES - 1) {
+            handleRetryOrExhaust(
+                job = job,
+                service = service,
+                stepNumber = stepNumber,
+                scannedPkg = scannedPkg,
+                reason = "ACTION_CLICK failed on \"$matchedLabel\"",
+                sampleLabels = service.collectVisibleLabels(root, limit = 6),
+                onExhausted = onExhausted,
+                onComplete = onComplete
             )
-            TrapFreezeOverlay.runWithTemporaryHideForGesture(
-                context = job.appContext,
-                preTapDelayMs = 150L
-            ) { restoreOverlay ->
-                val dispatched = service.dispatchTapGesture(cx, cy) { completed ->
-                    restoreOverlay()
-                    logStep(
-                        job.repository,
-                        job.sessionId,
-                        stepNumber,
-                        if (completed) successTitle else "Coordinate tap cancelled",
-                        "Fallback gesture tap (${cx.toInt()}, ${cy.toInt()}) for \"$matchedLabel\" completed=$completed; overlay restored.",
-                        if (completed) "SUCCESS" else "FALLBACK"
-                    )
-                    if (activeJob === job && isWipeInProgress) {
-                        job.step = nextStep
-                        job.retryCount = 0
-                        scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
-                    }
-                }
-                if (!dispatched) {
-                    restoreOverlay()
-                    if (activeJob === job && isWipeInProgress) {
-                        handleRetryOrFail(
-                            job = job,
-                            service = service,
-                            stepNumber = stepNumber,
-                            reason = "Matched \"$matchedLabel\" but ACTION_CLICK and dispatchGesture both failed",
-                            sampleLabels = service.collectVisibleLabels(root, limit = 6),
-                            onComplete = onComplete
-                        )
-                    }
-                }
-            }
             return
         }
 
-        handleRetryOrFail(
-            job = job,
-            service = service,
-            stepNumber = stepNumber,
-            reason = "Matched \"$matchedLabel\" but click failed and bounds were empty",
-            sampleLabels = service.collectVisibleLabels(root, limit = 6),
-            onComplete = onComplete
-        )
+        if (!job.gestureAttemptedThisStep) {
+            job.gestureAttemptedThisStep = true
+            val bounds = service.getNodeBounds(node)
+            if (bounds != null) {
+                val cx = bounds.centerX().toFloat()
+                val cy = bounds.centerY().toFloat()
+                logStep(
+                    job.repository,
+                    job.sessionId,
+                    stepNumber,
+                    "Gesture fallback (after 3 node failures)",
+                    "[$scannedPkg] Hiding overlay 150ms for tap (${cx.toInt()}, ${cy.toInt()}) on \"$matchedLabel\".",
+                    "INFO"
+                )
+                TrapFreezeOverlay.runWithTemporaryHideForGesture(job.appContext, 150L) { restoreOverlay ->
+                    val dispatched = service.dispatchTapGesture(cx, cy) { completed ->
+                        restoreOverlay()
+                        logStep(
+                            job.repository,
+                            job.sessionId,
+                            stepNumber,
+                            if (completed) "$successTitle (gesture)" else "Gesture fallback cancelled",
+                            "[$scannedPkg] Gesture tap (${cx.toInt()}, ${cy.toInt()}) completed=$completed; overlay restored.",
+                            if (completed) "SUCCESS" else "FALLBACK"
+                        )
+                        if (activeJob === job && isWipeInProgress) {
+                            if (completed) {
+                                job.step = nextStep
+                                job.retryCount = 0
+                                job.gestureAttemptedThisStep = false
+                                job.repository.prefs.updateTrapPendingStep(nextStep.name, job.action)
+                                scheduleDelayed(STEP_DELAY_MS) { runNextStep(job, onComplete) }
+                            } else {
+                                onExhausted()
+                            }
+                        }
+                    }
+                    if (!dispatched) {
+                        restoreOverlay()
+                        onExhausted()
+                    }
+                }
+                return
+            }
+        }
+
+        onExhausted()
     }
 
-    private fun handleRetryOrFail(
-        job: WipeJob,
+    private fun handleRetryOrExhaust(
+        job: TrapJob,
         service: HeroAccessibilityService,
         stepNumber: Int,
+        scannedPkg: String,
         reason: String,
         sampleLabels: List<String>,
+        onExhausted: () -> Unit,
         onComplete: (Boolean, String) -> Unit
     ) {
-        if (job.retryCount < MAX_RETRIES - 1) {
+        if (job.retryCount < MAX_NODE_RETRIES - 1) {
             job.retryCount += 1
             logStep(
                 job.repository,
                 job.sessionId,
                 stepNumber,
-                "Rescan retry ${job.retryCount}/$MAX_RETRIES",
+                "Rescan retry ${job.retryCount}/$MAX_NODE_RETRIES [$scannedPkg]",
                 "$reason. Retrying in ${STEP_DELAY_MS}ms...",
                 "INFO"
             )
@@ -598,26 +852,43 @@ object TrapWipeExecutor {
                 job.repository,
                 job.sessionId,
                 stepNumber,
-                "Step $stepNumber FAILED",
-                "$reason after $MAX_RETRIES retries. Visible: [$visibleSummary]",
+                "Step $stepNumber node failure [$scannedPkg]",
+                "$reason after $MAX_NODE_RETRIES tries. Visible: [$visibleSummary]",
                 "FALLBACK"
             )
-            SessionLockManager.clearAllSessions()
-            if (!service.goHome()) {
-                goHome(job.appContext)
-            }
-            finishAndCleanup(
-                job = job,
-                success = false,
-                summary = "Step $stepNumber failed: $reason",
-                delayBeforeHideMs = HOME_OVERLAY_DISMISS_DELAY_MS,
-                onComplete = onComplete
-            )
+            onExhausted()
         }
     }
 
+    private fun failAndRetryHome(
+        job: TrapJob,
+        service: HeroAccessibilityService,
+        stepNumber: Int,
+        reason: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        logStep(
+            job.repository,
+            job.sessionId,
+            stepNumber,
+            "Step $stepNumber FAILED",
+            "$reason for ${job.targetPackage}. Keeping TrapPending=true (clearable only after completion or owner PIN in HERO Vault).",
+            "FALLBACK"
+        )
+        SessionLockManager.clearAllSessions()
+        job.repository.prefs.updateTrapPendingStep(TrapStep.FIND_STORAGE.name, job.action)
+        if (!service.goHome()) goHome(job.appContext)
+        finishAndCleanup(
+            job = job,
+            success = false,
+            summary = reason,
+            delayBeforeHideMs = HOME_OVERLAY_DISMISS_DELAY_MS,
+            onComplete = onComplete
+        )
+    }
+
     private fun finishAndCleanup(
-        job: WipeJob,
+        job: TrapJob,
         success: Boolean,
         summary: String,
         delayBeforeHideMs: Long,
@@ -638,6 +909,18 @@ object TrapWipeExecutor {
         }
     }
 
+    private fun isPackageInstalled(context: Context, packageName: String): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(packageName, 0)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     private fun scheduleDelayed(delayMs: Long, block: () -> Unit) {
         val runnable = Runnable {
             activeRunnable = null
@@ -647,11 +930,11 @@ object TrapWipeExecutor {
         mainHandler.postDelayed(runnable, delayMs)
     }
 
-    private fun stepNumberFor(step: WipeStep): Int = when (step) {
-        WipeStep.FIND_STORAGE -> 2
-        WipeStep.FIND_CLEAR_STORAGE -> 3
-        WipeStep.FIND_CONFIRM -> 4
-        WipeStep.FINISH_HOME -> 5
+    private fun stepNumberFor(step: TrapStep): Int = when (step) {
+        TrapStep.FIND_STORAGE, TrapStep.FIND_UNINSTALL -> 2
+        TrapStep.FIND_CLEAR_STORAGE, TrapStep.FIND_CONFIRM_UNINSTALL -> 3
+        TrapStep.FIND_CONFIRM_WIPE, TrapStep.WAIT_UNINSTALL_DONE -> 4
+        TrapStep.FINISH_HOME -> 5
     }
 
     private fun logStep(

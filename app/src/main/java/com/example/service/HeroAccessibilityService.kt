@@ -6,6 +6,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.HeroApplication
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,12 +21,9 @@ data class NodeMatchResult(
 )
 
 /**
- * Accessibility Service used strictly for HERO Anti-Theft Trap Auto Wipe automation:
- * - Finding & clicking Settings App Info controls ("Storage & cache", "Clear storage", confirm)
- * - Climbing parent/grandparent nodes when labels themselves are non-clickable (Infinix/Tecno/Transsion)
- * - Performing coordinate gesture taps as fallback when ACTION_CLICK fails
- * - Scrolling forward when a setting row is off-screen
- * - Returning to Home after completion
+ * Accessibility Service used strictly for HERO Anti-Theft Trap Auto Wipe / Auto Uninstall automation.
+ * Scans interactive windows list (not just rootInActiveWindow) so Settings works reliably
+ * underneath the touch-blocking Freeze Overlay.
  *
  * Does NOT read passwords or collect personal data.
  */
@@ -35,11 +33,23 @@ class HeroAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+
+        // Auto-resume any persisted TrapPending immediately on Accessibility reconnect!
+        val app = application as? HeroApplication ?: return
+        if (app.repository.prefs.isTrapPending()) {
+            TrapWipeExecutor.resumePendingTrap(
+                context = this,
+                repository = app.repository,
+                reason = "Accessibility reconnected"
+            )
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (TrapWipeExecutor.isWipeInProgress &&
+        val app = application as? HeroApplication
+        val pending = app?.repository?.prefs?.isTrapPending() == true
+        if ((TrapWipeExecutor.isWipeInProgress || pending) &&
             event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         ) {
             TrapWipeExecutor.onForegroundPackageObserved(event.packageName?.toString())
@@ -56,14 +66,58 @@ class HeroAccessibilityService : AccessibilityService() {
             instance = null
         }
         _isConnected.value = false
-        if (TrapWipeExecutor.isWipeInProgress) {
-            TrapWipeExecutor.cancelActiveWipe()
-        }
+        // Keep TrapPending persisted! Only stop the active in-memory timer; overlay clears safely on disconnect.
+        TrapWipeExecutor.pauseForServiceDisconnect()
         super.onDestroy()
     }
 
     fun getCurrentRoot(): AccessibilityNodeInfo? {
         return runCatching { rootInActiveWindow }.getOrNull()
+    }
+
+    /**
+     * Scans accessibilityService.windows FIRST to find the Settings / PackageInstaller window
+     * even while HERO's Freeze Overlay is sitting on top of the screen.
+     * Falls back to rootInActiveWindow if no matching interactive window is found.
+     * Returns Pair(rootNode, scannedPackageName).
+     */
+    fun getBestSettingsRoot(knownSettingsPkg: String?): Pair<AccessibilityNodeInfo, String>? {
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        var bestFallback: Pair<AccessibilityNodeInfo, String>? = null
+
+        for (window in windowList) {
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg.isEmpty() || pkg == packageName || pkg.equals("com.android.systemui", ignoreCase = true)) {
+                continue
+            }
+            val lower = pkg.lowercase()
+            val isSettings = (knownSettingsPkg != null && pkg == knownSettingsPkg) ||
+                lower.contains("settings") ||
+                lower.contains("packageinstaller") ||
+                lower == "com.miui.securitycenter" ||
+                lower == "com.transsion.phonemanager" ||
+                lower == "com.coloros.safecenter" ||
+                lower == "com.oppo.safe" ||
+                lower == "com.vivo.permissionmanager"
+
+            // Prefer Settings dialog / topmost matching window immediately
+            if (isSettings) {
+                return root to pkg
+            }
+            if (bestFallback == null) {
+                bestFallback = root to pkg
+            }
+        }
+
+        val activeRoot = getCurrentRoot()
+        if (activeRoot != null) {
+            val activePkg = activeRoot.packageName?.toString().orEmpty()
+            if (activePkg.isNotEmpty() && activePkg != packageName && !activePkg.equals("com.android.systemui", ignoreCase = true)) {
+                return activeRoot to activePkg
+            }
+        }
+        return bestFallback
     }
 
     /**
