@@ -38,8 +38,13 @@ class HeroAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Events keep rootInActiveWindow fresh for TrapWipeExecutor rescans.
-        // We intentionally do not inspect text fields, passwords, or personal content.
+        if (event == null) return
+        if (TrapWipeExecutor.isWipeInProgress &&
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            TrapWipeExecutor.onForegroundPackageObserved(event.packageName?.toString())
+        }
+        // Intentionally never inspect text fields, passwords, or personal content.
     }
 
     override fun onInterrupt() {
@@ -51,6 +56,9 @@ class HeroAccessibilityService : AccessibilityService() {
             instance = null
         }
         _isConnected.value = false
+        if (TrapWipeExecutor.isWipeInProgress) {
+            TrapWipeExecutor.cancelActiveWipe()
+        }
         super.onDestroy()
     }
 

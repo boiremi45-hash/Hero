@@ -85,6 +85,7 @@ class HeroLockService : Service() {
         val app = application as HeroApplication
         val repository = app.repository
         val excludedPackages = repository.appsProvider.getExcludedPackages()
+        val homePackage = resolveHomePackage()
 
         monitorJob = serviceScope.launch {
             while (isActive) {
@@ -111,15 +112,17 @@ class HeroLockService : Service() {
                         continue
                     }
 
-                    // Immediately re-lock any unlocked app once the user leaves it
-                    SessionLockManager.onForegroundChanged(foregroundPkg, packageName)
+                    // Immediately re-lock any unlocked app once the user genuinely leaves it
+                    // (while ignoring finishing LockScreenActivity right after unlock)
+                    SessionLockManager.onForegroundChanged(foregroundPkg, packageName, homePackage, now)
 
                     val isExcluded = foregroundPkg in excludedPackages
                     if (!isExcluded) {
                         val lockedSet = repository.getLockedPackageNames()
                         if (foregroundPkg in lockedSet &&
                             !SessionLockManager.isUnlocked(foregroundPkg) &&
-                            now - lastLaunchAttemptMs > 800L
+                            !SessionLockManager.wasJustUnlocked(foregroundPkg, now) &&
+                            now - lastLaunchAttemptMs > 850L
                         ) {
                             lastLaunchAttemptMs = now
                             launchLockScreen(foregroundPkg)
@@ -166,8 +169,26 @@ class HeroLockService : Service() {
         return recent?.packageName ?: lastDetectedPackage
     }
 
+    private fun resolveHomePackage(): String? {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.resolveActivity(
+                homeIntent,
+                android.content.pm.PackageManager.ResolveInfoFlags.of(
+                    android.content.pm.PackageManager.MATCH_DEFAULT_ONLY.toLong()
+                )
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.resolveActivity(homeIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        return info?.activityInfo?.packageName
+    }
+
     private fun launchLockScreen(targetPackage: String) {
         SessionLockManager.currentLockScreenPackage = targetPackage
+        // Show instant native black/gold shield curtain to eliminate black transition lag before PIN draws
+        TrapFreezeOverlay.showInstantLockCurtain(this)
         val intent = LockScreenActivity.createIntent(this, targetPackage, isDummyTest = false)
         runCatching { startActivity(intent) }
     }

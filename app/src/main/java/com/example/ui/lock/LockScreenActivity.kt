@@ -24,6 +24,7 @@ import com.example.HeroApplication
 import com.example.data.HeroPreferences
 import com.example.data.PermissionChecker
 import com.example.data.SessionLockManager
+import com.example.service.TrapFreezeOverlay
 import com.example.service.TrapWipeExecutor
 import com.example.ui.theme.HeroTheme
 import kotlinx.coroutines.delay
@@ -52,11 +53,13 @@ class LockScreenActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        disableTransitions()
 
         targetPackage = intent.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
         isDummyTest = intent.getBooleanExtra(EXTRA_IS_DUMMY_TEST, false)
 
         if (targetPackage.isEmpty()) {
+            TrapFreezeOverlay.hideInstantLockCurtain()
             finish()
             return
         }
@@ -215,12 +218,22 @@ class LockScreenActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Dismiss the instant native lock curtain once our Compose PIN screen is ready on screen
+        window.decorView.post {
+            TrapFreezeOverlay.hideInstantLockCurtain()
+        }
+    }
+
     private fun unlockApp() {
         unlockedSuccessfully = true
         repository.prefs.resetWrongAttempts()
         SessionLockManager.markUnlocked(targetPackage)
+        TrapFreezeOverlay.hideInstantLockCurtain()
         vibrateLight()
         finish()
+        disableTransitions()
     }
 
     private fun triggerTrapDialog() {
@@ -234,44 +247,55 @@ class LockScreenActivity : FragmentActivity() {
     private fun handleTrapContinueTap() {
         trapContinueTapCount += 1
         vibrateLight()
-        // Count silently! Do NOT show progress (no 1/5, 2/5). On 5th tap execute trap mode.
+        // Count silently! Do NOT show progress (no 1/5, 2/5). On 5th tap execute trap mode immediately.
         if (trapContinueTapCount >= 5) {
             SessionLockManager.clearAllSessions()
+            // Show full-screen WindowManager Freeze Overlay immediately so thief sees Unlocking... and cannot touch anything
+            TrapFreezeOverlay.show(applicationContext)
             phase = LockScreenPhase.FakeUnlocking
-            lifecycleScope.launch {
-                // Keep fake "Unlocking..." loading screen strictly <= 2 seconds
-                delay(1500L)
-                TrapWipeExecutor.startWipe(
-                    context = applicationContext,
-                    repository = repository,
-                    targetPackage = targetPackage,
-                    wrongAttempts = sessionWrongAttempts,
-                    isDummyTest = isDummyTest,
-                    onAccessibilityOff = {
-                        // Accessibility is OFF — do not pretend to wipe. Return straight to Lock Screen.
+
+            TrapWipeExecutor.startWipe(
+                context = applicationContext,
+                repository = repository,
+                targetPackage = targetPackage,
+                wrongAttempts = sessionWrongAttempts,
+                isDummyTest = isDummyTest,
+                onAccessibilityOff = {
+                    // After 2s overlay, Accessibility is OFF — return straight to PIN screen
+                    runOnUiThread {
+                        trapContinueTapCount = 0
+                        enteredPin = ""
+                        phase = LockScreenPhase.Locked
+                    }
+                },
+                onComplete = { _, summary ->
+                    if (isDummyTest) {
                         runOnUiThread {
-                            trapContinueTapCount = 0
-                            enteredPin = ""
-                            phase = LockScreenPhase.Locked
-                        }
-                    },
-                    onComplete = { _, summary ->
-                        if (isDummyTest) {
-                            runOnUiThread {
-                                phase = LockScreenPhase.ProtectionActive(
-                                    headline = summary,
-                                    isDummyTest = true
-                                )
-                            }
+                            phase = LockScreenPhase.ProtectionActive(
+                                headline = summary,
+                                isDummyTest = true
+                            )
                         }
                     }
-                )
-                // For real apps with Accessibility ON, dismiss LockScreen immediately after App Info opens
-                // so Android Settings is visible for HeroAccessibilityService to click Storage -> Clear storage -> Delete.
-                if (!isDummyTest && TrapWipeExecutor.isWipeInProgress) {
-                    finish()
                 }
+            )
+
+            // For real apps with active Accessibility wipe, close LockScreenActivity immediately
+            // while Freeze Overlay stays on top so Settings runs invisibly underneath.
+            if (!isDummyTest && TrapWipeExecutor.isWipeInProgress) {
+                finish()
+                disableTransitions()
             }
+        }
+    }
+
+    private fun disableTransitions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
     }
 
@@ -352,7 +376,8 @@ class LockScreenActivity : FragmentActivity() {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
             )
         }
     }
